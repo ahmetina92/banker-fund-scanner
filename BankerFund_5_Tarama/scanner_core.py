@@ -1,0 +1,146 @@
+"""Pine v5 L3 Banker Fund `fundtrend` hesaplamasi. Yatirim tavsiyesi degildir."""
+import io
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+
+URL = 'https://www.nasdaqtrader.com/dynamic/symdir/'
+
+def us_symbols():
+    out = []
+    for file in ('nasdaqlisted.txt', 'otherlisted.txt'):
+        response = requests.get(URL + file, timeout=25, headers={'User-Agent': 'Mozilla/5.0'})
+        response.raise_for_status()
+        d = pd.read_csv(io.StringIO(response.text), sep='|', dtype=str, on_bad_lines='skip')
+        if file == 'nasdaqlisted.txt':
+            d = d[(d['Test Issue'] == 'N') & (d['ETF'] == 'N')]
+            col, exchange = 'Symbol', 'NASDAQ'
+        else:
+            d = d[(d['Exchange'] == 'N') & (d['Test Issue'] == 'N') & (d['ETF'] == 'N')]
+            col, exchange = 'ACT Symbol', 'NYSE'
+        for s in d[col].dropna().astype(str):
+            if s and not any(c in s for c in '$^/ ') and not s.startswith('File Creation'):
+                out.append((s.replace('.', '-'), exchange))
+    return list(dict.fromkeys(out))
+
+def xsa(source, length, weight=1):
+    """Pine xsa: first seed when src[len] exists; recursive thereafter."""
+    a = np.asarray(source, dtype=float)
+    r = np.full(len(a), np.nan)
+    for i in range(length, len(a)):
+        if not np.isfinite(a[i]):
+            continue
+        if np.isfinite(r[i-1]):
+            r[i] = (a[i] * weight + r[i-1] * (length-weight)) / length
+        elif np.isfinite(a[i-length:i+1]).all():
+            r[i] = a[i-length+1:i+1].mean()
+    return r
+
+def calc_fundtrend(df):
+    if df is None or len(df) < 70:
+        return np.nan
+    h = pd.to_numeric(df['High'], errors='coerce')
+    l = pd.to_numeric(df['Low'], errors='coerce')
+    c = pd.to_numeric(df['Close'], errors='coerce')
+    lo = l.rolling(27).min()
+    hi = h.rolling(27).max()
+    v = ((c-lo) / (hi-lo).replace(0, np.nan) * 100).to_numpy()
+    a = xsa(v, 5, 1)
+    b = xsa(a, 3, 1)
+    return float(((3*a - 2*b - 50)*1.032 + 50)[-1])
+
+def download_batch(tickers, period="9mo", interval="1d"):
+    data = yf.download(tickers=tickers, period=period, interval=interval, ignore_tz=False, auto_adjust=False,
+                       progress=False, threads=False, group_by='ticker', timeout=25)
+    result = {}
+    for ticker in tickers:
+        try:
+            frame = data[ticker] if isinstance(data.columns, pd.MultiIndex) else data
+            frame = frame[['Open', 'High', 'Low', 'Close']].dropna()
+            result[ticker] = frame if len(frame) >= 1 else None
+        except (KeyError, TypeError, ValueError):
+            result[ticker] = None
+    return result
+
+import time
+HEADERS = {"User-Agent":"Mozilla/5.0"}
+def german_symbols(max_pages=12):
+    """Best-effort public TradingView Germany screener symbol discovery.
+    XETR -> Yahoo .DE; FWB/FRA -> Yahoo .F. Unsupported venues excluded and counted.
+    """
+    url = 'https://scanner.tradingview.com/germany/scan'
+    results, errors = [], []
+    for start in range(0, max_pages * 1000, 1000):
+        payload = {
+            'filter': [{'left': 'type', 'operation': 'equal', 'right': 'stock'}],
+            'options': {'lang': 'en'},
+            'symbols': {'query': {'types': []}, 'tickers': []},
+            'columns': ['name', 'exchange', 'description'],
+            'sort': {'sortBy': 'name', 'sortOrder': 'asc'},
+            'range': [start, start + 999],
+        }
+        try:
+            resp = requests.post(url, json=payload, headers=HEADERS, timeout=35)
+            resp.raise_for_status()
+            data = resp.json()
+            rows = data.get('data', [])
+            for item in rows:
+                values = item.get('d', [])
+                if len(values) < 2:
+                    continue
+                sym, exchange = str(values[0] or '').strip(), str(values[1] or '').upper()
+                if not sym or any(c in sym for c in ' /:'):
+                    continue
+                if exchange in ('XETR', 'XETRA'):
+                    results.append((sym + '.DE', 'XETRA'))
+                else:
+                    venues = {'FWB':('.F','FRANKFURT'),'FRA':('.F','FRANKFURT'),'FWB2':('.F','FRANKFURT'),'BER':('.BE','BERLIN'),'DUS':('.DU','DÜSSELDORF'),'HAM':('.HM','HAMBURG'),'HAN':('.HA','HANNOVER'),'MUN':('.MU','MÜNCHEN'),'STU':('.SG','STUTTGART')}
+                    if exchange in venues:
+                        suffix, venue = venues[exchange]
+                        results.append((sym + suffix, venue))
+                    else:
+                        errors.append('Desteklenmeyen borsa: '+exchange)
+            if len(rows) < 1000:
+                break
+            time.sleep(0.2)
+        except Exception as exc:
+            errors.append(f'Almanya sembol kaynağı: {exc}')
+            break
+    if not results and not errors:
+        errors.append('Almanya kaynağı boş liste döndürdü.')
+    return list(dict.fromkeys(results)), errors
+
+
+OHLC = {'Open':'first','High':'max','Low':'min','Close':'last'}
+def candles_for(df, timeframe, exchange):
+    df = df.sort_index().copy()
+    idx = pd.DatetimeIndex(df.index)
+    zone = 'America/New_York' if exchange in ('NASDAQ','NYSE') else 'Europe/Berlin'
+    if idx.tz is not None:
+        idx = idx.tz_convert(zone).tz_localize(None)
+    df.index = idx
+    if timeframe == '1W':
+        return df.resample('W-FRI').agg(OHLC).dropna()
+    if timeframe == '4H':
+        # Regular-session anchored buckets, reset each trading day.
+        anchor = 570 if exchange in ('NASDAQ','NYSE') else (540 if exchange == 'XETRA' else 480)
+        minute = idx.hour*60 + idx.minute
+        buckets = idx.normalize() + pd.to_timedelta(anchor + ((minute-anchor)//240)*240, unit='min')
+        return df.groupby(buckets).agg(OHLC).dropna()
+    return df
+
+def supertrend(df, length=10, factor=3):
+    h,l,c = (df[k].to_numpy(dtype=float) for k in ('High','Low','Close'))
+    n=len(c)
+    if n < length+2: raise ValueError('ATR için yetersiz mum')
+    tr=np.maximum(h-l, np.maximum(abs(h-np.r_[c[0],c[:-1]]),abs(l-np.r_[c[0],c[:-1]])))
+    atr=np.full(n,np.nan); atr[length-1]=tr[:length].mean()
+    for i in range(length,n): atr[i]=(atr[i-1]*(length-1)+tr[i])/length
+    upper=(h+l)/2+factor*atr; lower=(h+l)/2-factor*atr
+    direction=np.ones(n,dtype=int)
+    for i in range(length,n):
+        if not (lower[i]>lower[i-1] or c[i-1]<lower[i-1]): lower[i]=lower[i-1]
+        if not (upper[i]<upper[i-1] or c[i-1]>upper[i-1]): upper[i]=upper[i-1]
+        direction[i]=(-1 if c[i]>upper[i] else 1) if direction[i-1]==1 else (1 if c[i]<lower[i] else -1)
+    return bool(direction[-2]==1 and direction[-1]==-1), float(lower[-1] if direction[-1]==-1 else upper[-1])
