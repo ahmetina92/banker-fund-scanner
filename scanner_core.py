@@ -7,7 +7,8 @@ import yfinance as yf
 
 URL = 'https://www.nasdaqtrader.com/dynamic/symdir/'
 
-def us_symbols():
+def us_symbols(with_names=False):
+    names = {}
     out = []
     for file in ('nasdaqlisted.txt', 'otherlisted.txt'):
         response = requests.get(URL + file, timeout=25, headers={'User-Agent': 'Mozilla/5.0'})
@@ -22,7 +23,8 @@ def us_symbols():
         for s in d[col].dropna().astype(str):
             if s and not any(c in s for c in '$^/ ') and not s.startswith('File Creation'):
                 out.append((s.replace('.', '-'), exchange))
-    return list(dict.fromkeys(out))
+                names[s.replace('.', '-')] = str(d.loc[d[col] == s, 'Security Name'].iloc[0])
+    return (list(dict.fromkeys(out)), names) if with_names else list(dict.fromkeys(out))
 
 def xsa(source, length, weight=1):
     """Pine xsa: first seed when src[len] exists; recursive thereafter."""
@@ -65,7 +67,8 @@ def download_batch(tickers, period="9mo", interval="1d"):
 
 import time
 HEADERS = {"User-Agent":"Mozilla/5.0"}
-def german_symbols(max_pages=12):
+def german_symbols(max_pages=12, with_names=False):
+    names = {}
     """Best-effort public TradingView Germany screener symbol discovery.
     XETR -> Yahoo .DE; FWB/FRA -> Yahoo .F. Unsupported venues excluded and counted.
     """
@@ -94,11 +97,13 @@ def german_symbols(max_pages=12):
                     continue
                 if exchange in ('XETR', 'XETRA'):
                     results.append((sym + '.DE', 'XETRA'))
+                    names[sym + '.DE'] = str(values[2] or '') if len(values)>2 else ''
                 else:
                     venues = {'FWB':('.F','FRANKFURT'),'FRA':('.F','FRANKFURT'),'FWB2':('.F','FRANKFURT'),'BER':('.BE','BERLIN'),'DUS':('.DU','DÜSSELDORF'),'HAM':('.HM','HAMBURG'),'HAN':('.HA','HANNOVER'),'MUN':('.MU','MÜNCHEN'),'STU':('.SG','STUTTGART')}
                     if exchange in venues:
                         suffix, venue = venues[exchange]
                         results.append((sym + suffix, venue))
+                        names[sym + suffix] = str(values[2] or '') if len(values)>2 else ''
                     else:
                         errors.append('Desteklenmeyen borsa: '+exchange)
             if len(rows) < 1000:
@@ -109,7 +114,7 @@ def german_symbols(max_pages=12):
             break
     if not results and not errors:
         errors.append('Almanya kaynağı boş liste döndürdü.')
-    return list(dict.fromkeys(results)), errors
+    return (list(dict.fromkeys(results)), errors, names) if with_names else (list(dict.fromkeys(results)), errors)
 
 
 OHLC = {'Open':'first','High':'max','Low':'min','Close':'last'}
