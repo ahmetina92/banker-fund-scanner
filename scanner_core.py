@@ -314,7 +314,7 @@ def lorentzian(df):
     return hit,float(score),{'Sinyal yönü':direction,'Giriş':float(c[-1]) if hit else None,'ML geçmiş mum':n}
 
 
-def master_fusion(daily, primary, tf, exchange, volume):
+def master_fusion(daily, primary, tf, exchange, volume, threshold=65, require_volume=False):
     """Experimental directional consensus; higher timeframes are context, not independent votes."""
     weekly=candles_for(daily,'1W',exchange)
     day=candles_for(daily,'1D',exchange)
@@ -328,6 +328,11 @@ def master_fusion(daily, primary, tf, exchange, volume):
     if not np.isfinite([bf,prev]).all(): raise ValueError('MASTER: Banker Fund hesaplanamadı')
     nh,nline,nd=nostradamus(primary)
     lh,ml,ld=lorentzian(primary)
+    recent_n=[nd['Sinyal yönü']]; recent_l=[ld['Sinyal yönü']]
+    for lag in (1,2):
+        if len(primary)-lag>=100:
+            recent_n.append(nostradamus(primary.iloc[:-lag])[2]['Sinyal yönü'])
+            recent_l.append(lorentzian(primary.iloc[:-lag])[2]['Sinyal yönü'])
     c=float(primary.Close.iloc[-1]); h=primary.High.to_numpy(float); l=primary.Low.to_numpy(float); close=primary.Close.to_numpy(float)
     tr=np.maximum(h-l,np.maximum(abs(h-np.r_[close[0],close[:-1]]),abs(l-np.r_[close[0],close[:-1]])))
     atr=tr[:14].mean()
@@ -344,13 +349,13 @@ def master_fusion(daily, primary, tf, exchange, volume):
         votes={ '1W':(w,10),'1D':(d,10),'4H':(p,5)}
         if tf=='1D': votes={'1W':(w,10),'1D':(d,15)}
         if tf=='1W': votes={'1W':(w,25)}
-        return (20 if banker else 0)+sum(weight for direction,weight in votes.values() if direction==s)+(25 if nd['Sinyal yönü']==label else 15 if (c-nline)*s>0 else 0)+max(0,s*ml)*2.5+vp
+        return (20 if banker else 0)+sum(weight for direction,weight in votes.values() if direction==s)+(25 if label in recent_n else 15 if (c-nline)*s>0 else 0)+max(0,s*ml)*2.5+vp
     a,b=score(1),score(-1); s=1 if a>b else -1; best=max(a,b); label='AL' if s==1 else 'SAT'
-    trigger=nd['Sinyal yönü']==label or ld['Sinyal yönü']==label
+    trigger=label in recent_n or label in recent_l
     aligned=w==s and (tf=='1W' or d==s) and p==s
     extended=abs(c-float(primary.Close.tail(15).mean()))>3*atr
     volatile=atr/c>.12
-    hit=bool(best>=70 and abs(a-b)>=20 and trigger and aligned and not extended and not volatile and v in ('Uygun','Çok yüksek'))
+    hit=bool(best>=threshold and abs(a-b)>=10 and trigger and not extended and not volatile and (not require_volume or v in ('Uygun','Çok yüksek')))
     stop=float(l[-1]-atr if s==1 else h[-1]+atr)
     if stop<=0: hit=False
     reasons=[]
@@ -358,9 +363,9 @@ def master_fusion(daily, primary, tf, exchange, volume):
     if not aligned: reasons.append('Trend uyumsuz')
     if extended: reasons.append('Fiyat uzamış')
     if volatile: reasons.append('ATR yüksek')
-    if v not in ('Uygun','Çok yüksek'): reasons.append('Likidite yetersiz/bilinmiyor')
-    if best<70 or abs(a-b)<20: reasons.append('Puan yetersiz')
+    if v not in ('Uygun','Çok yüksek'): reasons.append('Likidite yetersiz/bilinmiyor' + (' (engel)' if require_volume else ' (uyarı)'))
+    if best<threshold or abs(a-b)<10: reasons.append('Puan yetersiz')
     if stop<=0: reasons.append('Stop geçersiz')
-    out={'Sinyal yönü':('GÜÇLÜ ' if best>=85 else '')+label if hit else 'BEKLE','AL puanı':round(a,1),'SAT puanı':round(b,1),'Banker Fund':round(bf,2),'ML puanı':ml,'Haftalık trend':'AL' if w==1 else 'SAT','Günlük trend':'AL' if d==1 else 'SAT','NOSTRADAMUS':nd['Sinyal yönü'] or 'Yeni sinyal yok','Lorentzian':ld['Sinyal yönü'] or 'Yeni sinyal yok','MASTER açıklama':'; '.join(reasons) or 'Koşullar sağlandı','Giriş':c if hit else None,'Stop Loss':stop if hit else None,'ML geçmiş mum':len(primary)}
+    out={'Sinyal yönü':('GÜÇLÜ ' if best>=85 else '')+label if hit else 'BEKLE','Aday yönü':label if a!=b else 'NÖTR','AL puanı':round(a,1),'SAT puanı':round(b,1),'Banker Fund':round(bf,2),'ML puanı':ml,'Haftalık trend':'AL' if w==1 else 'SAT','Günlük trend':'AL' if d==1 else 'SAT','NOSTRADAMUS':', '.join(f'{x} ({i} mum önce)' for i,x in enumerate(recent_n) if x) or 'Yeni sinyal yok','Lorentzian':', '.join(f'{x} ({i} mum önce)' for i,x in enumerate(recent_l) if x) or 'Yeni sinyal yok','MASTER açıklama':'; '.join(reasons) or 'Koşullar sağlandı','Giriş':c if hit else None,'Stop Loss':stop if hit else None,'ML geçmiş mum':len(primary)}
     out.update({f'TP{k}':c+(c-stop)*k if hit else None for k in (1,2,3)})
     return hit,best,out

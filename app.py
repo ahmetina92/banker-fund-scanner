@@ -38,7 +38,7 @@ def display_rows(df):
     df['Yahoo Finance']=df.Hisse.map(lambda s: 'https://finance.yahoo.com/quote/'+quote(s,safe=''))
     venues={'BIST':'BIST','XETRA':'XETR','FRANKFURT':'FWB','BERLIN':'BER','DÜSSELDORF':'DUS','HAMBURG':'HAM','HANNOVER':'HAN','MÜNCHEN':'MUN','STUTTGART':'STU'}
     df['TradingView']=[ 'https://www.tradingview.com/chart/?symbol='+quote(venues.get(e,e)+':'+(s.rsplit('.',1)[0] if e in venues else s.replace('-','.')),safe='') for s,e in zip(df.Hisse,df.Borsa)]
-    extra_cols=[c for c in ['Zaman dilimi','Sinyal yönü','Giriş','Stop Loss','TP1','TP2','TP3','ML geçmiş mum','AL puanı','SAT puanı','Banker Fund','ML puanı','Haftalık trend','Günlük trend','NOSTRADAMUS','Lorentzian','MASTER açıklama'] if c in df.columns]
+    extra_cols=[c for c in ['Zaman dilimi','Sinyal yönü','Giriş','Stop Loss','TP1','TP2','TP3','ML geçmiş mum','Aday yönü','AL puanı','SAT puanı','Banker Fund','ML puanı','Haftalık trend','Günlük trend','NOSTRADAMUS','Lorentzian','MASTER açıklama'] if c in df.columns]
     return df[['Şirket adı','Borsa','Durum','Değer','Son fiyat','Day Trade','Ort. günlük hacim','Para birimi','RVOL (tam gün bazlı)','Veri zamanı','TradingView','Yahoo Finance','Hata']+extra_cols]
 
 links={'TradingView':st.column_config.LinkColumn('TradingView',display_text='Grafik aç'),'Yahoo Finance':st.column_config.LinkColumn('Yahoo Finance',display_text='Bilgi aç')}
@@ -55,7 +55,10 @@ for label,tf in [('4 Saatlik','4H'),('Günlük','1D'),('Haftalık','1W')]:
 st.subheader('Lorentzian — Yeni AL ve SAT')
 for label,tf in [('4 Saatlik','4H'),('Günlük','1D'),('Haftalık','1W')]:
     if st.button(f'🔎 {label} Lorentzian Tara ({tf})',key='lc'+tf,use_container_width=True): mode=('Lorentzian',tf)
-st.subheader('MASTER FUSION PRO — deneysel sentez')
+st.subheader('MASTER FUSION V2 — deneysel sentez')
+preset=st.selectbox('FUSION hassasiyeti',['Agresif','Dengeli','Seçici'],index=1)
+threshold=st.slider('FUSION minimum puan',40,100,{'Agresif':55,'Dengeli':65,'Seçici':80}[preset],key='fusion_threshold_'+preset)
+require_volume=st.checkbox('FUSION: yüksek hacim zorunlu',value=False)
 for label,tf in [('4 Saatlik','4H'),('Günlük','1D'),('Haftalık','1W')]:
     if st.button(f'⚡ {label} MASTER SİNYAL ({tf})',key='master'+tf,use_container_width=True): mode=('MASTER',tf)
 if mode:
@@ -120,7 +123,7 @@ if mode:
                     elif kind=='MASTER':
                         daily=daily_frames.get(s)
                         if daily is None: raise ValueError('MASTER: günlük veri yok')
-                        hit,val,details=master_fusion(daily,candles,tf,e,row); row.update(details)
+                        hit,val,details=master_fusion(daily,candles,tf,e,row,threshold,require_volume); row.update(details)
                     elif kind=='Lorentzian':
                         hit,val,details=lorentzian(candles); row.update(details)
                     else: hit,val=supertrend(candles)
@@ -131,6 +134,10 @@ if mode:
     for row in rows:
         if row['Durum']=='Sinyal' and not row['Şirket adı']:
             row['Şirket adı']=lookup_name(row['Hisse'])
+    if kind=='MASTER':
+        for row in sorted((r for r in rows if r['Durum']=='Sinyal yok'),key=lambda r:r['Değer'],reverse=True)[:20]:
+            if not row['Şirket adı']: row['Şirket adı']=lookup_name(row['Hisse'])
+        st.session_state['fusion_settings']=(threshold,require_volume)
     st.session_state['results']=(mode,rows,warnings)
 if 'results' in st.session_state:
     (kind,tf),rows,warnings=st.session_state['results']; df=pd.DataFrame(rows); hits=df[df.Durum=='Sinyal']; errors=df[df.Durum=='Hata']
@@ -148,6 +155,12 @@ if 'results' in st.session_state:
     shown=shown[shown["Şirket adı"].str.contains(query,case=False,regex=False)]
     st.dataframe(shown,hide_index=True,use_container_width=True,column_config=links)
     st.download_button('Sinyalleri CSV indir',display_rows(hits).to_csv(index=False).encode('utf-8-sig'),'sinyaller.csv')
+    if kind=='MASTER':
+        st.caption(f'Taramada kullanılan ayarlar: {st.session_state.get("fusion_settings",(65,False))}')
+        candidates=df[df.Durum=='Sinyal yok'].sort_values('Değer',ascending=False).head(20)
+        st.subheader('En güçlü 20 fırsat adayı — AL/SAT sinyali değildir')
+        st.dataframe(display_rows(candidates),hide_index=True,use_container_width=True,column_config=links)
+        if len(errors)==len(df): st.error('Hiçbir hisse hesaplanamadı. Aşağıdaki hata sütununu kontrol edin.')
     with st.expander('Tüm taranan hisseler / WDC kontrolü'):
         query=st.text_input('Şirket adı veya kod ile ara',key='query'); all_rows=display_rows(df); st.dataframe(all_rows[all_rows['Şirket adı'].str.contains(query,case=False,regex=False) | df.Hisse.str.contains(query,case=False,regex=False)],hide_index=True,column_config=links)
         st.download_button('Tüm sonuçları CSV indir',display_rows(df).to_csv(index=False).encode('utf-8-sig'),'tum_sonuclar.csv')
