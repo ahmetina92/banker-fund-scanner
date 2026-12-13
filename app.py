@@ -48,7 +48,8 @@ st.subheader('Supertrend — ATR 10 / Factor 3 / Yeni AL')
 for label,tf in [('4 Saatlik','4H'),('Günlük','1D'),('Haftalık','1W')]:
     if st.button(f'🔎 {label} Supertrend Tara ({tf})',key='st'+tf,use_container_width=True): mode=('Supertrend',tf)
 st.subheader('NOSTRADAMUS — Low / Yeni AL ve SAT')
-if st.button('🔎 NOSTRADAMUS Tara (4H + 1D + 1W)',use_container_width=True): mode=('NOSTRADAMUS','Tümü')
+for label,tf in [('4 Saatlik','4H'),('Günlük','1D'),('Haftalık','1W')]:
+    if st.button(f'🔎 {label} NOSTRADAMUS Tara ({tf})',key='nostra'+tf,use_container_width=True): mode=('NOSTRADAMUS',tf)
 if mode:
     kind,tf=mode; symbols=[]; warnings=[]; names={}
     if any(m in markets for m in ['NASDAQ','NYSE']):
@@ -80,7 +81,7 @@ if mode:
     for msg in dict.fromkeys(warnings): st.warning(msg)
     if not symbols: st.error('Taranacak hisse yok.'); st.stop()
     rows=[]; progress=st.progress(0)
-    timeframes=['4H','1D','1W'] if kind=='NOSTRADAMUS' else [tf]
+    timeframes=[tf]
     for ti,tf in enumerate(timeframes):
         for offset in range(0,len(symbols),batch):
             group=symbols[offset:offset+batch]; error=None
