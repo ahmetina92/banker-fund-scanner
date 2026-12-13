@@ -220,3 +220,76 @@ def nostradamus(df, factor=5.0):
         entry=c[-1]; stop=l[-1]-risk[-1] if bull else h[-1]+risk[-1]
         out.update({'Giriş':entry,'Stop Loss':stop,**{f'TP{k}':entry+(entry-stop)*k for k in (1,2,3)}})
     return bool(bull or bear),float(line[-1]),out
+
+# Python adaptation of jdehorty's Lorentzian Classification, MLExtensions/2
+# and KernelFunctions/2. Original authorship: © jdehorty.
+# Mozilla Public License 2.0: https://mozilla.org/MPL/2.0/
+def lorentzian(df):
+    o,h,l,c=(df[k].to_numpy(dtype=float) for k in ('Open','High','Low','Close'))
+    n=len(c)
+    if n<100 or not np.isfinite([o,h,l,c]).all():
+        raise ValueError('Lorentzian: en az 100 geçerli mum gerekli')
+    def ema(a,k):
+        return pd.Series(a).ewm(span=k,adjust=False,ignore_na=True).mean().to_numpy()
+    def rma(a,k):
+        out=np.full(n,np.nan); seed=[]; v=np.nan
+        for i,x in enumerate(a):
+            if np.isfinite(x):
+                if len(seed)<k:
+                    seed.append(x)
+                    if len(seed)==k: v=np.mean(seed)
+                else: v=(v*(k-1)+x)/k
+            out[i]=v
+        return out
+    def div(a,b):
+        with np.errstate(divide='ignore',invalid='ignore'):
+            return np.where(b!=0,a/b,np.nan)
+    def norm(a):
+        s=pd.Series(a); return ((s-s.cummin())/(s.cummax()-s.cummin()).clip(lower=1e-9)).to_numpy()
+    delta=np.r_[np.nan,np.diff(c)]
+    def rsi(k):
+        up=rma(np.maximum(delta,0),k); dn=rma(np.maximum(-delta,0),k)
+        return div(up,up+dn)
+    hlc=(h+l+c)/3; e=ema(hlc,10); wt=ema(div(hlc-e,.015*ema(abs(hlc-e),10)),11)
+    wt=norm(wt-pd.Series(wt).rolling(4).mean().to_numpy())
+    cs=pd.Series(c); avg=cs.rolling(20).mean(); md=cs.rolling(20).apply(lambda a: np.mean(abs(a-a.mean())),raw=True)
+    cci=norm(div((cs-avg).to_numpy(),.015*md.to_numpy()))
+    prev=np.r_[0.,c[:-1]]; tr0=np.maximum(h-l,np.maximum(abs(h-prev),abs(l-prev)))
+    up=h-np.r_[0.,h[:-1]]; dn=np.r_[0.,l[:-1]]-l
+    def accum(a):
+        out=np.empty(n); v=0.
+        for i,x in enumerate(a): v=.95*v+x; out[i]=v
+        return out
+    p=accum(np.where(up>dn,np.maximum(up,0),0)); m=accum(np.where(dn>up,np.maximum(dn,0),0)); t=accum(tr0)
+    p=div(p,t); m=div(m,t); adx=rma(div(abs(p-m),p+m),20)
+    features=np.column_stack([rsi(14),wt,cci,adx,rsi(9)])
+    tr=tr0.copy(); tr[0]=h[0]-l[0]; vol=tr>rma(tr,10)
+    src=(o+h+l+c)/4; curve=np.full(n,np.nan); v1=0.; v2=0.
+    for i in range(n):
+        v1=.2*(src[i]-src[i-1])+.8*(v1 if np.isfinite(v1) else 0.) if i else np.nan
+        v2=.1*(h[i]-l[i])+.8*v2
+        if v2 and np.isfinite(v1):
+            w=abs(v1/v2); a=(-w*w+np.sqrt(w**4+16*w*w))/8
+            curve[i]=a*src[i]+(1-a)*(curve[i-1] if i and np.isfinite(curve[i-1]) else 0.)
+    slope=np.r_[np.nan,abs(np.diff(curve))]; baseline=ema(slope,200); regime=div(slope-baseline,baseline)>=-.1
+    lag=np.arange(27); weights=(1+lag**2/(2*8**2*8))**-8.; kernel=np.r_[np.full(26,np.nan),np.convolve(c,weights/weights.sum(),mode='valid')]
+    labels=np.zeros(n,dtype=int); labels[4:]=np.sign(c[:-4]-c[4:]).astype(int)
+    # Pine retains neighbor arrays between bars and tests i%4 != 0.
+    distances=[]; predictions=[]; signal=0; score=0; hit=False; direction=''
+    for j in range(max(0,n-1-2000),n):
+        old=signal; last=-1.; end=min(j+1,2000)
+        if np.isfinite(features[j]).all():
+            ds=np.log1p(abs(features[:end]-features[j])).sum(axis=1)
+            for i in range(end):
+                d=ds[i]
+                if i%4 and d>=last:
+                    last=d; distances.append(d); predictions.append(labels[i])
+                    if len(predictions)>8:
+                        last=distances[6]; distances.pop(0); predictions.pop(0)
+        score=sum(predictions)
+        if vol[j] and regime[j] and score: signal=1 if score>0 else -1
+        if j==n-1:
+            if signal!=old and signal==1 and kernel[j]>kernel[j-1]: direction='AL'
+            if signal!=old and signal==-1 and kernel[j]<kernel[j-1]: direction='SAT'
+            hit=bool(direction)
+    return hit,float(score),{'Sinyal yönü':direction,'Giriş':float(c[-1]) if hit else None,'ML geçmiş mum':n}
