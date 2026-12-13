@@ -312,3 +312,55 @@ def lorentzian(df):
             if signal!=old and signal==-1 and kernel[j]<kernel[j-1]: direction='SAT'
             hit=bool(direction)
     return hit,float(score),{'Sinyal yönü':direction,'Giriş':float(c[-1]) if hit else None,'ML geçmiş mum':n}
+
+
+def master_fusion(daily, primary, tf, exchange, volume):
+    """Experimental directional consensus; higher timeframes are context, not independent votes."""
+    weekly=candles_for(daily,'1W',exchange)
+    day=candles_for(daily,'1D',exchange)
+    if len(weekly)<70 or len(day)<100 or len(primary)<100:
+        raise ValueError('MASTER: haftalık 70, günlük ve seçili periyot 100 mum gerekli')
+    def trend(f):
+        _,line=supertrend(f)
+        return 1 if f.Close.iloc[-1]>line else -1
+    w,d,p=trend(weekly),trend(day),trend(primary)
+    bf=calc_fundtrend(day); prev=calc_fundtrend(day.iloc[:-1])
+    if not np.isfinite([bf,prev]).all(): raise ValueError('MASTER: Banker Fund hesaplanamadı')
+    nh,nline,nd=nostradamus(primary)
+    lh,ml,ld=lorentzian(primary)
+    c=float(primary.Close.iloc[-1]); h=primary.High.to_numpy(float); l=primary.Low.to_numpy(float); close=primary.Close.to_numpy(float)
+    tr=np.maximum(h-l,np.maximum(abs(h-np.r_[close[0],close[:-1]]),abs(l-np.r_[close[0],close[:-1]])))
+    atr=tr[:14].mean()
+    for x in tr[14:]: atr=(13*atr+x)/14
+    if not np.isfinite(atr) or atr<=0 or c<=0: raise ValueError('MASTER: ATR geçersiz')
+    # Volume is a quality gate, not evidence of direction.
+    v=volume.get('Day Trade'); rv=volume.get('RVOL (tam gün bazlı)')
+    vp=7 if v=='Çok yüksek' else 5 if v=='Uygun' else 2 if v=='Orta' else 0
+    vp+=3 if rv is not None and np.isfinite(rv) and rv>=1.5 else 0
+    def score(s):
+        label='AL' if s==1 else 'SAT'
+        banker=(bf<20 and bf>prev) if s==1 else (bf>80 and bf<prev)
+        # Avoid counting the same timeframe twice.
+        votes={ '1W':(w,10),'1D':(d,10),'4H':(p,5)}
+        if tf=='1D': votes={'1W':(w,10),'1D':(d,15)}
+        if tf=='1W': votes={'1W':(w,25)}
+        return (20 if banker else 0)+sum(weight for direction,weight in votes.values() if direction==s)+(25 if nd['Sinyal yönü']==label else 15 if (c-nline)*s>0 else 0)+max(0,s*ml)*2.5+vp
+    a,b=score(1),score(-1); s=1 if a>b else -1; best=max(a,b); label='AL' if s==1 else 'SAT'
+    trigger=nd['Sinyal yönü']==label or ld['Sinyal yönü']==label
+    aligned=w==s and (tf=='1W' or d==s) and p==s
+    extended=abs(c-float(primary.Close.tail(15).mean()))>3*atr
+    volatile=atr/c>.12
+    hit=bool(best>=70 and abs(a-b)>=20 and trigger and aligned and not extended and not volatile and v in ('Uygun','Çok yüksek'))
+    stop=float(l[-1]-atr if s==1 else h[-1]+atr)
+    if stop<=0: hit=False
+    reasons=[]
+    if not trigger: reasons.append('Yeni tetikleyici yok')
+    if not aligned: reasons.append('Trend uyumsuz')
+    if extended: reasons.append('Fiyat uzamış')
+    if volatile: reasons.append('ATR yüksek')
+    if v not in ('Uygun','Çok yüksek'): reasons.append('Likidite yetersiz/bilinmiyor')
+    if best<70 or abs(a-b)<20: reasons.append('Puan yetersiz')
+    if stop<=0: reasons.append('Stop geçersiz')
+    out={'Sinyal yönü':('GÜÇLÜ ' if best>=85 else '')+label if hit else 'BEKLE','AL puanı':round(a,1),'SAT puanı':round(b,1),'Banker Fund':round(bf,2),'ML puanı':ml,'Haftalık trend':'AL' if w==1 else 'SAT','Günlük trend':'AL' if d==1 else 'SAT','NOSTRADAMUS':nd['Sinyal yönü'] or 'Yeni sinyal yok','Lorentzian':ld['Sinyal yönü'] or 'Yeni sinyal yok','MASTER açıklama':'; '.join(reasons) or 'Koşullar sağlandı','Giriş':c if hit else None,'Stop Loss':stop if hit else None,'ML geçmiş mum':len(primary)}
+    out.update({f'TP{k}':c+(c-stop)*k if hit else None for k in (1,2,3)})
+    return hit,best,out
