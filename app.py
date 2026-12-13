@@ -3,21 +3,23 @@ import pandas as pd
 import yfinance as yf
 from urllib.parse import quote
 import streamlit as st
-from scanner_core import us_symbols, german_symbols, download_batch, candles_for, calc_fundtrend, supertrend, liquidity, market_cap_rank, nostradamus, lorentzian
+from scanner_core import us_symbols, german_symbols, turkish_symbols, download_batch, candles_for, calc_fundtrend, supertrend, liquidity, market_cap_rank, nostradamus, lorentzian
 st.set_page_config(page_title='Banker Fund & Supertrend & NOSTRADAMUS & Lorentzian',page_icon='📈',layout='wide')
 st.title('📈 Banker Fund & Supertrend & NOSTRADAMUS & Lorentzian Tarayıcı')
-st.caption('NASDAQ · NYSE · Almanya | Güncel mum dahil')
+st.caption('NASDAQ · NYSE · Almanya · BIST | Güncel mum dahil')
 st.warning('Ücretsiz veriler gecikebilir veya eksik olabilir. Almanya otomatik sembol kaynağı resmî API değildir; tüm hisseler garanti edilmez. 4H mumları saatlik veriden oluşturulur ve TradingView ile farklı olabilir.')
 @st.cache_data(ttl=3600,show_spinner=False)
 def get_us(): return us_symbols(with_names=True)
 @st.cache_data(ttl=3600,show_spinner=False)
 def get_de(): return german_symbols(with_names=True)
+@st.cache_data(ttl=3600,show_spinner=False)
+def get_tr(): return turkish_symbols()
 with st.sidebar:
-    markets=st.multiselect('Borsalar',['NASDAQ','NYSE','Almanya'],default=['NASDAQ','NYSE','Almanya'])
+    markets=st.multiselect('Borsalar',['NASDAQ','NYSE','Almanya','BIST'],default=['NASDAQ','NYSE','Almanya'])
     top300=st.checkbox('En büyük 300 şirketi tara (piyasa değeri)',value=False)
     high_only=st.checkbox('Sadece yüksek hacimli sinyalleri göster',value=False)
     batch=st.selectbox('İstek grubu',[5,10,20,30],index=1)
-    extra=st.text_input('Ek kontrol hisseleri (virgülle)',placeholder='WDC, SAP.DE')
+    extra=st.text_input('Ek kontrol hisseleri (virgülle)',placeholder='WDC, SAP.DE, THYAO.IS')
     st.caption('Ek hisseler de taranır. Alman listesi otomatik alınır; CSV yedek olarak kullanılır.')
 @st.cache_data(ttl=86400,show_spinner=False)
 def lookup_name(symbol):
@@ -34,7 +36,7 @@ def display_rows(df):
     if 'Şirket adı' not in df: df['Şirket adı']=''
     df['Şirket adı']=df['Şirket adı'].fillna('').replace('', 'İsim bulunamadı')
     df['Yahoo Finance']=df.Hisse.map(lambda s: 'https://finance.yahoo.com/quote/'+quote(s,safe=''))
-    venues={'XETRA':'XETR','FRANKFURT':'FWB','BERLIN':'BER','DÜSSELDORF':'DUS','HAMBURG':'HAM','HANNOVER':'HAN','MÜNCHEN':'MUN','STUTTGART':'STU'}
+    venues={'BIST':'BIST','XETRA':'XETR','FRANKFURT':'FWB','BERLIN':'BER','DÜSSELDORF':'DUS','HAMBURG':'HAM','HANNOVER':'HAN','MÜNCHEN':'MUN','STUTTGART':'STU'}
     df['TradingView']=[ 'https://www.tradingview.com/chart/?symbol='+quote(venues.get(e,e)+':'+(s.rsplit('.',1)[0] if e in venues else s.replace('-','.')),safe='') for s,e in zip(df.Hisse,df.Borsa)]
     extra_cols=[c for c in ['Zaman dilimi','Sinyal yönü','Giriş','Stop Loss','TP1','TP2','TP3','ML geçmiş mum'] if c in df.columns]
     return df[['Şirket adı','Borsa','Durum','Değer','Son fiyat','Day Trade','Ort. günlük hacim','Para birimi','RVOL (tam gün bazlı)','Veri zamanı','TradingView','Yahoo Finance','Hata']+extra_cols]
@@ -67,11 +69,15 @@ if mode:
         if path.exists():
             try: symbols.extend((s.strip().upper(),'XETRA') for s in pd.read_csv(path,comment='#')['symbol'].dropna() if s.strip().upper().endswith('.DE'))
             except Exception as exc: warnings.append('CSV hatası: '+str(exc))
+    if 'BIST' in markets:
+        try:
+            tr,err,tr_names=get_tr(); names.update(tr_names); symbols.extend(tr); warnings.extend(err)
+        except Exception as exc: warnings.append('BIST liste hatası: '+str(exc))
     symbols=list(dict.fromkeys(symbols))
     if top300:
         selected=[]
         for m in markets:
-            pool=[x for x in symbols if (x[1]==m if m!='Almanya' else x[1] not in ('NASDAQ','NYSE'))]
+            pool=[x for x in symbols if (x[1]==m if m!='Almanya' else x[1] not in ('NASDAQ','NYSE','BIST'))]
             try:
                 ranked=market_cap_rank(pool,m)
                 if len(ranked)<300: warnings.append(f'{m}: piyasa değeriyle eşleşen {len(ranked)} şirket bulundu; 300 garanti değil.')
@@ -80,7 +86,7 @@ if mode:
         symbols=selected
     for s in ([] if top300 else extra.upper().split(',')):
         s=s.strip()
-        if s and not any(x[0]==s for x in symbols): symbols.append((s,'XETRA' if s.endswith('.DE') else 'FRANKFURT' if s.endswith('.F') else 'NASDAQ'))
+        if s and not any(x[0]==s for x in symbols): symbols.append((s,'BIST' if s.endswith('.IS') else 'XETRA' if s.endswith('.DE') else 'FRANKFURT' if s.endswith('.F') else 'NASDAQ'))
     for msg in dict.fromkeys(warnings): st.warning(msg)
     if not symbols: st.error('Taranacak hisse yok.'); st.stop()
     rows=[]; progress=st.progress(0)
@@ -97,7 +103,7 @@ if mode:
             for s,e in group:
                 row={'Hisse':s,'Şirket adı':names.get(s,''),'Borsa':e,'Durum':'Hata','Değer':None,'Son fiyat':None,'Veri zamanı':None,'Hata':'','Zaman dilimi':tf}
                 row.update(liquidity(daily_frames.get(s),e))
-                row['Para birimi']='USD' if e in ('NASDAQ','NYSE') else 'EUR'
+                row['Para birimi']='USD' if e in ('NASDAQ','NYSE') else 'TRY' if e=='BIST' else 'EUR'
                 try:
                     frame=frames.get(s)
                     if frame is None or frame.empty: raise ValueError(error or 'Veri alınamadı')
@@ -127,7 +133,7 @@ if 'results' in st.session_state:
     if kind=='Lorentzian': st.caption('Değer = ML puanı (-8 ile +8). Geçmiş mum sayısı veri sağlayıcısına bağlıdır; TradingView ile farklı sinyal oluşabilir. Orijinal göstergede fiyat bazlı TP/SL yoktur.')
     query=st.text_input("Şirket adına göre sinyal ara")
     if high_only and 'Day Trade' in hits: hits=hits[hits['Day Trade'].isin(['Uygun','Çok yüksek'])]
-    st.caption('Hacim: önceki 20 günlük kapanış × lot ortalaması; RVOL bugünkü hacim / önceki 20 tam gün ortalaması (seans saatine göre düzeltilmez). Spread ölçülmez. Top 300 her seçili piyasa için ayrı; ek kontrol kodları bu modda kapalıdır.')
+    st.caption('Hacim: önceki 20 günlük kapanış × lot ortalaması; RVOL bugünkü hacim / önceki 20 tam gün ortalaması (seans saatine göre düzeltilmez). BIST için sabit eşikler: 500 milyon TL çok yüksek, 100 milyon TL uygun, 20 milyon TL orta; altı düşük. Bunlar yaklaşık tarama eşikleridir. Spread ölçülmez. Top 300 her seçili piyasa için ayrı; ek kontrol kodları bu modda kapalıdır.')
     shown=display_rows(hits)
     shown=shown[shown["Şirket adı"].str.contains(query,case=False,regex=False)]
     st.dataframe(shown,hide_index=True,use_container_width=True,column_config=links)

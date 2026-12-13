@@ -117,11 +117,29 @@ def german_symbols(max_pages=12, with_names=False):
     return (list(dict.fromkeys(results)), errors, names) if with_names else (list(dict.fromkeys(results)), errors)
 
 
+def turkish_symbols():
+    results, names, errors = [], {}, []
+    for start in range(0, 10000, 1000):
+        payload={'filter':[{'left':'type','operation':'equal','right':'stock'},{'left':'exchange','operation':'equal','right':'BIST'}], 'options':{'lang':'tr'},'symbols':{'query':{'types':[]},'tickers':[]},'columns':['name','exchange','description'],'sort':{'sortBy':'name','sortOrder':'asc'},'range':[start,start+999]}
+        try:
+            r=requests.post('https://scanner.tradingview.com/turkey/scan',json=payload,headers=HEADERS,timeout=35); r.raise_for_status()
+            rows=r.json().get('data',[])
+            for item in rows:
+                name,ex,desc=item['d']
+                if ex=='BIST' and isinstance(name,str) and name.isalnum():
+                    ticker=name+'.IS'; results.append((ticker,'BIST')); names[ticker]=desc or ''
+            if len(rows)<1000: break
+        except Exception as exc:
+            errors.append('BIST liste hatası: '+str(exc)); break
+    if not results: errors.append('BIST otomatik listesi boş; ek kontrol alanına .IS kodları girilebilir.')
+    return list(dict.fromkeys(results)),errors,names
+
+
 OHLC = {'Open':'first','High':'max','Low':'min','Close':'last'}
 def candles_for(df, timeframe, exchange):
     df = df.sort_index().copy()
     idx = pd.DatetimeIndex(df.index)
-    zone = 'America/New_York' if exchange in ('NASDAQ','NYSE') else 'Europe/Berlin'
+    zone = 'America/New_York' if exchange in ('NASDAQ','NYSE') else 'Europe/Istanbul' if exchange=='BIST' else 'Europe/Berlin'
     if idx.tz is not None:
         idx = idx.tz_convert(zone).tz_localize(None)
     df.index = idx
@@ -129,7 +147,7 @@ def candles_for(df, timeframe, exchange):
         return df.resample('W-FRI').agg(OHLC).dropna()
     if timeframe == '4H':
         # Regular-session anchored buckets, reset each trading day.
-        anchor = 570 if exchange in ('NASDAQ','NYSE') else (540 if exchange == 'XETRA' else 480)
+        anchor = 570 if exchange in ('NASDAQ','NYSE') else (600 if exchange=='BIST' else 540 if exchange == 'XETRA' else 480)
         minute = idx.hour*60 + idx.minute
         buckets = idx.normalize() + pd.to_timedelta(anchor + ((minute-anchor)//240)*240, unit='min')
         return df.groupby(buckets).agg(OHLC).dropna()
@@ -154,7 +172,7 @@ def supertrend(df, length=10, factor=3):
 def liquidity(frame, exchange):
     if frame is None or 'Volume' not in frame or len(frame)<21:
         return {'Day Trade':'Veri yok','Ort. günlük hacim':None,'RVOL (tam gün bazlı)':None}
-    zone='America/New_York' if exchange in ('NASDAQ','NYSE') else 'Europe/Berlin'
+    zone='America/New_York' if exchange in ('NASDAQ','NYSE') else 'Europe/Istanbul' if exchange=='BIST' else 'Europe/Berlin'
     now=pd.Timestamp.now(tz=zone)
     idx=pd.DatetimeIndex(frame.index)
     dates=idx.tz_convert(zone).date if idx.tz is not None else idx.date
@@ -164,23 +182,24 @@ def liquidity(frame, exchange):
         return {'Day Trade':'Veri yok','Ort. günlük hacim':None,'RVOL (tam gün bazlı)':None}
     amount=float((hist.Close*hist.Volume).mean())
     base=float(hist.Volume.mean())
-    status='Çok yüksek' if amount>=50e6 else 'Uygun' if amount>=10e6 else 'Orta' if amount>=2e6 else 'Düşük'
+    high, suitable, medium = (500e6,100e6,20e6) if exchange=='BIST' else (50e6,10e6,2e6)
+    status='Çok yüksek' if amount>=high else 'Uygun' if amount>=suitable else 'Orta' if amount>=medium else 'Düşük'
     return {'Day Trade':status,'Ort. günlük hacim':round(amount,2),'RVOL (tam gün bazlı)':round(float(frame.Volume.iloc[-1])/base,2) if base>0 and dates[-1]==now.date() and pd.notna(frame.Volume.iloc[-1]) else None}
 
 
 def market_cap_rank(symbols, market):
     # Rank the discovered universe using screener market capitalization.
-    venue_map={'NASDAQ':'NASDAQ','NYSE':'NYSE','XETR':'XETRA','XETRA':'XETRA','FWB':'FRANKFURT','FRA':'FRANKFURT','FWB2':'FRANKFURT','BER':'BERLIN','DUS':'DÜSSELDORF','HAM':'HAMBURG','HAN':'HANNOVER','MUN':'MÜNCHEN','STU':'STUTTGART'}
+    venue_map={'BIST':'BIST','NASDAQ':'NASDAQ','NYSE':'NYSE','XETR':'XETRA','XETRA':'XETRA','FWB':'FRANKFURT','FRA':'FRANKFURT','FWB2':'FRANKFURT','BER':'BERLIN','DUS':'DÜSSELDORF','HAM':'HAMBURG','HAN':'HANNOVER','MUN':'MÜNCHEN','STU':'STUTTGART'}
     suffix={'XETRA':'.DE','FRANKFURT':'.F','BERLIN':'.BE','DÜSSELDORF':'.DU','HAMBURG':'.HM','HANNOVER':'.HA','MÜNCHEN':'.MU','STUTTGART':'.SG'}
     universe=set(symbols); ranked=[]; seen=set(); issuers=set()
     for start in range(0,20000,1000):
         filters=[{'left':'type','operation':'equal','right':'stock'}]
         if market!='Almanya': filters.append({'left':'exchange','operation':'equal','right':market})
         payload={'filter':filters,'options':{'lang':'en'},'symbols':{'query':{'types':[]},'tickers':[]},'columns':['name','exchange','market_cap_basic','description'],'sort':{'sortBy':'market_cap_basic','sortOrder':'desc'},'range':[start,start+999]}
-        r=requests.post('https://scanner.tradingview.com/'+('germany' if market=='Almanya' else 'america')+'/scan',json=payload,headers=HEADERS,timeout=35); r.raise_for_status()
+        r=requests.post('https://scanner.tradingview.com/'+('germany' if market=='Almanya' else 'turkey' if market=='BIST' else 'america')+'/scan',json=payload,headers=HEADERS,timeout=35); r.raise_for_status()
         rows=r.json().get('data',[])
         for item in rows:
-            name,ex,cap,description=item['d']; venue=venue_map.get(ex); ticker=str(name).replace('.','-') if market!='Almanya' else str(name)+suffix.get(venue,'')
+            name,ex,cap,description=item['d']; venue=venue_map.get(ex); ticker=str(name)+'.IS' if market=='BIST' else str(name).replace('.','-') if market!='Almanya' else str(name)+suffix.get(venue,'')
             pair=(ticker,venue); issuer=str(description or ticker).strip().casefold()
             if pair not in universe or pair in seen or issuer in issuers or not isinstance(cap,(int,float)) or not np.isfinite(cap) or cap<=0: continue
             ranked.append(pair); seen.add(pair); issuers.add(issuer)
