@@ -3,9 +3,9 @@ import pandas as pd
 import yfinance as yf
 from urllib.parse import quote
 import streamlit as st
-from scanner_core import us_symbols, german_symbols, download_batch, candles_for, calc_fundtrend, supertrend, liquidity, market_cap_rank
-st.set_page_config(page_title='Banker Fund & Supertrend',page_icon='📈',layout='wide')
-st.title('📈 Banker Fund & Supertrend Tarayıcı')
+from scanner_core import us_symbols, german_symbols, download_batch, candles_for, calc_fundtrend, supertrend, liquidity, market_cap_rank, nostradamus
+st.set_page_config(page_title='Banker Fund & Supertrend & NOSTRADAMUS',page_icon='📈',layout='wide')
+st.title('📈 Banker Fund & Supertrend & NOSTRADAMUS Tarayıcı')
 st.caption('NASDAQ · NYSE · Almanya | Güncel mum dahil')
 st.warning('Ücretsiz veriler gecikebilir veya eksik olabilir. Almanya otomatik sembol kaynağı resmî API değildir; tüm hisseler garanti edilmez. 4H mumları saatlik veriden oluşturulur ve TradingView ile farklı olabilir.')
 @st.cache_data(ttl=3600,show_spinner=False)
@@ -36,7 +36,8 @@ def display_rows(df):
     df['Yahoo Finance']=df.Hisse.map(lambda s: 'https://finance.yahoo.com/quote/'+quote(s,safe=''))
     venues={'XETRA':'XETR','FRANKFURT':'FWB','BERLIN':'BER','DÜSSELDORF':'DUS','HAMBURG':'HAM','HANNOVER':'HAN','MÜNCHEN':'MUN','STUTTGART':'STU'}
     df['TradingView']=[ 'https://www.tradingview.com/chart/?symbol='+quote(venues.get(e,e)+':'+(s.rsplit('.',1)[0] if e in venues else s.replace('-','.')),safe='') for s,e in zip(df.Hisse,df.Borsa)]
-    return df[['Şirket adı','Borsa','Durum','Değer','Son fiyat','Day Trade','Ort. günlük hacim','Para birimi','RVOL (tam gün bazlı)','Veri zamanı','TradingView','Yahoo Finance','Hata']]
+    extra_cols=[c for c in ['Zaman dilimi','Sinyal yönü','Giriş','Stop Loss','TP1','TP2','TP3'] if c in df.columns]
+    return df[['Şirket adı','Borsa','Durum','Değer','Son fiyat','Day Trade','Ort. günlük hacim','Para birimi','RVOL (tam gün bazlı)','Veri zamanı','TradingView','Yahoo Finance','Hata']+extra_cols]
 
 links={'TradingView':st.column_config.LinkColumn('TradingView',display_text='Grafik aç'),'Yahoo Finance':st.column_config.LinkColumn('Yahoo Finance',display_text='Bilgi aç')}
 mode=None
@@ -46,6 +47,8 @@ for label,tf in [('Günlük','1D'),('Haftalık','1W')]:
 st.subheader('Supertrend — ATR 10 / Factor 3 / Yeni AL')
 for label,tf in [('4 Saatlik','4H'),('Günlük','1D'),('Haftalık','1W')]:
     if st.button(f'🔎 {label} Supertrend Tara ({tf})',key='st'+tf,use_container_width=True): mode=('Supertrend',tf)
+st.subheader('NOSTRADAMUS — Low / Yeni AL ve SAT')
+if st.button('🔎 NOSTRADAMUS Tara (4H + 1D + 1W)',use_container_width=True): mode=('NOSTRADAMUS','Tümü')
 if mode:
     kind,tf=mode; symbols=[]; warnings=[]; names={}
     if any(m in markets for m in ['NASDAQ','NYSE']):
@@ -77,31 +80,35 @@ if mode:
     for msg in dict.fromkeys(warnings): st.warning(msg)
     if not symbols: st.error('Taranacak hisse yok.'); st.stop()
     rows=[]; progress=st.progress(0)
-    for offset in range(0,len(symbols),batch):
-        group=symbols[offset:offset+batch]; error=None
-        try: frames=download_batch(list(dict.fromkeys(s for s,e in group)),period='60d' if tf=='4H' else '3y' if tf=='1W' else '9mo',interval='1h' if tf=='4H' else '1d')
-        except Exception as exc: frames={}; error=str(exc)
-        daily_frames=frames
-        if tf=='4H':
-            try: daily_frames=download_batch(list(dict.fromkeys(s for s,e in group)),period='3mo',interval='1d')
-            except Exception: daily_frames={}
-        for s,e in group:
-            row={'Hisse':s,'Şirket adı':names.get(s,''),'Borsa':e,'Durum':'Hata','Değer':None,'Son fiyat':None,'Veri zamanı':None,'Hata':''}
-            row.update(liquidity(daily_frames.get(s),e))
-            row['Para birimi']='USD' if e in ('NASDAQ','NYSE') else 'EUR'
-            try:
-                frame=frames.get(s)
-                if frame is None or frame.empty: raise ValueError(error or 'Veri alınamadı')
-                candles=candles_for(frame,tf,e)
-                if kind=='Banker Fund':
-                    val=calc_fundtrend(candles)
-                    if not pd.notna(val): raise ValueError('Fundtrend hesaplanamadı / yetersiz mum')
-                    hit=val<5
-                else: hit,val=supertrend(candles)
-                row.update({'Durum':'Sinyal' if hit else 'Sinyal yok','Değer':round(val,6),'Son fiyat':float(candles.Close.iloc[-1]),'Veri zamanı':str(frame.index[-1])})
-            except Exception as exc: row['Hata']=str(exc)[:200]
-            rows.append(row)
-        progress.progress(min(1,(offset+len(group))/len(symbols)),text=f'{offset+len(group)}/{len(symbols)} tarandı')
+    timeframes=['4H','1D','1W'] if kind=='NOSTRADAMUS' else [tf]
+    for ti,tf in enumerate(timeframes):
+        for offset in range(0,len(symbols),batch):
+            group=symbols[offset:offset+batch]; error=None
+            try: frames=download_batch(list(dict.fromkeys(s for s,e in group)),period='60d' if tf=='4H' else '3y' if tf=='1W' else '9mo',interval='1h' if tf=='4H' else '1d')
+            except Exception as exc: frames={}; error=str(exc)
+            daily_frames=frames
+            if tf=='4H':
+                try: daily_frames=download_batch(list(dict.fromkeys(s for s,e in group)),period='3mo',interval='1d')
+                except Exception: daily_frames={}
+            for s,e in group:
+                row={'Hisse':s,'Şirket adı':names.get(s,''),'Borsa':e,'Durum':'Hata','Değer':None,'Son fiyat':None,'Veri zamanı':None,'Hata':'','Zaman dilimi':tf}
+                row.update(liquidity(daily_frames.get(s),e))
+                row['Para birimi']='USD' if e in ('NASDAQ','NYSE') else 'EUR'
+                try:
+                    frame=frames.get(s)
+                    if frame is None or frame.empty: raise ValueError(error or 'Veri alınamadı')
+                    candles=candles_for(frame,tf,e)
+                    if kind=='Banker Fund':
+                        val=calc_fundtrend(candles)
+                        if not pd.notna(val): raise ValueError('Fundtrend hesaplanamadı / yetersiz mum')
+                        hit=val<5
+                    elif kind=='NOSTRADAMUS':
+                        hit,val,details=nostradamus(candles); row.update(details)
+                    else: hit,val=supertrend(candles)
+                    row.update({'Durum':'Sinyal' if hit else 'Sinyal yok','Değer':round(val,6),'Son fiyat':float(candles.Close.iloc[-1]),'Veri zamanı':str(frame.index[-1])})
+                except Exception as exc: row['Hata']=str(exc)[:200]
+                rows.append(row)
+            progress.progress(min(1,(ti*len(symbols)+offset+len(group))/(len(symbols)*len(timeframes))),text=f'{tf}: {offset+len(group)}/{len(symbols)} tarandı')
     for row in rows:
         if row['Durum']=='Sinyal' and not row['Şirket adı']:
             row['Şirket adı']=lookup_name(row['Hisse'])
@@ -110,7 +117,7 @@ if 'results' in st.session_state:
     (kind,tf),rows,warnings=st.session_state['results']; df=pd.DataFrame(rows); hits=df[df.Durum=='Sinyal']; errors=df[df.Durum=='Hata']
     st.subheader(f'{kind} — {tf}')
     a,b,c,d=st.columns(4); a.metric('Denenen',len(df)); b.metric('Hesaplanan',len(df)-len(errors)); c.metric('Sinyal',len(hits)); d.metric('Hata',len(errors))
-    st.caption('Değer: Banker Fund veya Supertrend çizgisi. Veri zamanı sağlayıcının son mumudur.')
+    st.caption('Değer: Banker Fund veya Supertrend çizgisi. NOSTRADAMUS hedefleri sinyal mumunun kapanış fiyatı ve ATR14 üzerinden hesaplanır. Güncel mum değişebilir. Veri zamanı sağlayıcının son mumudur.')
     query=st.text_input("Şirket adına göre sinyal ara")
     if high_only and 'Day Trade' in hits: hits=hits[hits['Day Trade'].isin(['Uygun','Çok yüksek'])]
     st.caption('Hacim: önceki 20 günlük kapanış × lot ortalaması; RVOL bugünkü hacim / önceki 20 tam gün ortalaması (seans saatine göre düzeltilmez). Spread ölçülmez. Top 300 her seçili piyasa için ayrı; ek kontrol kodları bu modda kapalıdır.')

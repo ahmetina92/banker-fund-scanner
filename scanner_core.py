@@ -187,3 +187,36 @@ def market_cap_rank(symbols, market):
             if len(ranked)==300: return ranked
         if len(rows)<1000: break
     return ranked
+
+
+def nostradamus(df, factor=5.0):
+    """Pine close-based Supertrend(11), SMA15 cross filter, ATR14 targets."""
+    h,l,c = (df[k].to_numpy(dtype=float) for k in ('High','Low','Close'))
+    n=len(c)
+    if n<30 or not np.isfinite(np.array([h,l,c])).all():
+        raise ValueError('NOSTRADAMUS: yetersiz veya geçersiz mum')
+    prev=np.r_[c[0],c[:-1]]
+    tr=np.maximum(h-l,np.maximum(abs(h-prev),abs(l-prev)))
+    def rma(length):
+        a=np.full(n,np.nan); a[length-1]=tr[:length].mean()
+        for i in range(length,n): a[i]=(a[i-1]*(length-1)+tr[i])/length
+        return a
+    atr=rma(11); risk=rma(14)
+    upper=c+factor*atr; lower=c-factor*atr
+    line=np.full(n,np.nan); direction=np.ones(n,dtype=int)
+    for i in range(10,n):
+        pl=lower[i-1] if np.isfinite(lower[i-1]) else 0.
+        pu=upper[i-1] if np.isfinite(upper[i-1]) else 0.
+        lower[i]=lower[i] if lower[i]>pl or c[i-1]<pl else pl
+        upper[i]=upper[i] if upper[i]<pu or c[i-1]>pu else pu
+        if np.isfinite(atr[i-1]):
+            direction[i]=(-1 if c[i]>upper[i] else 1) if line[i-1]==pu else (1 if c[i]<lower[i] else -1)
+        line[i]=lower[i] if direction[i]==-1 else upper[i]
+    sma=c[-15:].mean()
+    bull=c[-1]>line[-1] and c[-2]<=line[-2] and c[-1]>=sma
+    bear=c[-1]<line[-1] and c[-2]>=line[-2] and c[-1]<=sma
+    out={'Sinyal yönü':'AL' if bull else 'SAT' if bear else '', 'Giriş':None,'Stop Loss':None,'TP1':None,'TP2':None,'TP3':None}
+    if bull or bear:
+        entry=c[-1]; stop=l[-1]-risk[-1] if bull else h[-1]+risk[-1]
+        out.update({'Giriş':entry,'Stop Loss':stop,**{f'TP{k}':entry+(entry-stop)*k for k in (1,2,3)}})
+    return bool(bull or bear),float(line[-1]),out
