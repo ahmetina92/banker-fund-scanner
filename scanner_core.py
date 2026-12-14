@@ -139,10 +139,14 @@ OHLC = {'Open':'first','High':'max','Low':'min','Close':'last'}
 def candles_for(df, timeframe, exchange):
     df = df.sort_index().copy()
     idx = pd.DatetimeIndex(df.index)
-    zone = 'America/New_York' if exchange in ('NASDAQ','NYSE') else 'Europe/Istanbul' if exchange=='BIST' else 'Europe/Berlin'
+    zone = 'UTC' if exchange=='BINANCE' else 'America/New_York' if exchange in ('NASDAQ','NYSE') else 'Europe/Istanbul' if exchange=='BIST' else 'Europe/Berlin'
     if idx.tz is not None:
         idx = idx.tz_convert(zone).tz_localize(None)
     df.index = idx
+    if exchange=='BINANCE':
+        if timeframe=='1W': return df.resample('W-MON',label='left',closed='left').agg(OHLC).dropna()
+        if timeframe=='4H': return df.resample('4h').agg(OHLC).dropna()
+        return df
     if timeframe == '1W':
         return df.resample('W-FRI').agg(OHLC).dropna()
     if timeframe == '4H':
@@ -172,7 +176,7 @@ def supertrend(df, length=10, factor=3):
 def liquidity(frame, exchange):
     if frame is None or 'Volume' not in frame or len(frame)<21:
         return {'Day Trade':'Veri yok','Ort. günlük hacim':None,'RVOL (tam gün bazlı)':None}
-    zone='America/New_York' if exchange in ('NASDAQ','NYSE') else 'Europe/Istanbul' if exchange=='BIST' else 'Europe/Berlin'
+    zone='UTC' if exchange=='BINANCE' else 'America/New_York' if exchange in ('NASDAQ','NYSE') else 'Europe/Istanbul' if exchange=='BIST' else 'Europe/Berlin'
     now=pd.Timestamp.now(tz=zone)
     idx=pd.DatetimeIndex(frame.index)
     dates=idx.tz_convert(zone).date if idx.tz is not None else idx.date
@@ -369,3 +373,37 @@ def master_fusion(daily, primary, tf, exchange, volume, threshold=65, require_vo
     out={'Sinyal yönü':('GÜÇLÜ ' if best>=85 else '')+label if hit else 'BEKLE','Aday yönü':label if a!=b else 'NÖTR','AL puanı':round(a,1),'SAT puanı':round(b,1),'Banker Fund':round(bf,2),'ML puanı':ml,'Haftalık trend':'AL' if w==1 else 'SAT','Günlük trend':'AL' if d==1 else 'SAT','NOSTRADAMUS':', '.join(f'{x} ({i} mum önce)' for i,x in enumerate(recent_n) if x) or 'Yeni sinyal yok','Lorentzian':', '.join(f'{x} ({i} mum önce)' for i,x in enumerate(recent_l) if x) or 'Yeni sinyal yok','MASTER açıklama':'; '.join(reasons) or 'Koşullar sağlandı','Giriş':c if hit else None,'Stop Loss':stop if hit else None,'ML geçmiş mum':len(primary)}
     out.update({f'TP{k}':c+(c-stop)*k if hit else None for k in (1,2,3)})
     return hit,best,out
+
+
+def binance_api(path, params=None):
+    # Public spot market data, no credentials required.
+    r=requests.get('https://data-api.binance.vision/api/v3/'+path,params=params,timeout=25)
+    r.raise_for_status()
+    return r.json()
+
+def binance_symbols():
+    rows=binance_api('exchangeInfo')['symbols']; pairs=[]; names={}
+    for r in rows:
+        base=r['baseAsset']
+        if r['status']!='TRADING' or r['quoteAsset']!='USDT' or not r.get('isSpotTradingAllowed',False): continue
+        if base.endswith(('UP','DOWN','BULL','BEAR')) and base[:-2 if base.endswith('UP') else -4] in {x['baseAsset'] for x in rows}: continue
+        pairs.append((r['symbol'],'BINANCE')); names[r['symbol']]=base+' / USDT'
+    return pairs,names
+
+def binance_rank(pool):
+    amounts={r['symbol']:float(r['quoteVolume']) for r in binance_api('ticker/24hr')}
+    return sorted((p for p in pool if p[0] in amounts),key=lambda p:amounts[p[0]],reverse=True)[:300]
+
+def binance_candles(symbol, interval, count):
+    rows=[]; end=None
+    while len(rows)<count:
+        params={'symbol':symbol,'interval':interval,'limit':min(1000,count-len(rows))}
+        if end is not None: params['endTime']=end
+        part=binance_api('klines',params)
+        if not part: break
+        rows=part+rows; end=part[0][0]-1
+        if len(part)<params['limit']: break
+    if not rows: raise ValueError('Binance: mum verisi yok')
+    f=pd.DataFrame([[r[0],*r[1:6]] for r in rows],columns=['Time','Open','High','Low','Close','Volume'])
+    f.index=pd.to_datetime(f.pop('Time'),unit='ms',utc=True)
+    return f.astype(float).sort_index()
