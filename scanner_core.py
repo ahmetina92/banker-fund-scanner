@@ -369,3 +369,18 @@ def master_fusion(daily, primary, tf, exchange, volume, threshold=65, require_vo
     out={'Sinyal yönü':('GÜÇLÜ ' if best>=85 else '')+label if hit else 'BEKLE','Aday yönü':label if a!=b else 'NÖTR','AL puanı':round(a,1),'SAT puanı':round(b,1),'Banker Fund':round(bf,2),'ML puanı':ml,'Haftalık trend':'AL' if w==1 else 'SAT','Günlük trend':'AL' if d==1 else 'SAT','NOSTRADAMUS':', '.join(f'{x} ({i} mum önce)' for i,x in enumerate(recent_n) if x) or 'Yeni sinyal yok','Lorentzian':', '.join(f'{x} ({i} mum önce)' for i,x in enumerate(recent_l) if x) or 'Yeni sinyal yok','MASTER açıklama':'; '.join(reasons) or 'Koşullar sağlandı','Giriş':c if hit else None,'Stop Loss':stop if hit else None,'ML geçmiş mum':len(primary)}
     out.update({f'TP{k}':c+(c-stop)*k if hit else None for k in (1,2,3)})
     return hit,best,out
+
+
+def bollinger_zone(df, length=20):
+    """Pine SMA(close,20), biased stdev (ddof=0), inclusive lower-band zone."""
+    close = pd.to_numeric(df['Close'], errors='coerce')
+    if len(close) < length or not np.isfinite(close.iloc[-length:]).all():
+        raise ValueError('Bollinger: yetersiz veya geçersiz mum')
+    window = close.iloc[-length:]
+    price = float(window.iloc[-1])
+    basis = float(window.mean())
+    dev = float(window.std(ddof=0))
+    lower2, lower3 = basis - 2*dev, basis - 3*dev
+    hit = dev > 0 and lower3 <= price <= lower2
+    z = (price-basis)/dev if dev > 0 else 0.0
+    return hit, z, {'BB Alt 2':lower2, 'BB Alt 3':lower3, 'BB SMA 20':basis}

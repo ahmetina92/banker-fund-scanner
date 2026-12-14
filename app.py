@@ -3,7 +3,7 @@ import pandas as pd
 import yfinance as yf
 from urllib.parse import quote
 import streamlit as st
-from scanner_core import us_symbols, german_symbols, turkish_symbols, download_batch, candles_for, calc_fundtrend, supertrend, liquidity, market_cap_rank, nostradamus, lorentzian, master_fusion
+from scanner_core import us_symbols, german_symbols, turkish_symbols, download_batch, candles_for, calc_fundtrend, supertrend, liquidity, market_cap_rank, nostradamus, lorentzian, master_fusion, bollinger_zone
 st.set_page_config(page_title='Banker Fund & Supertrend & NOSTRADAMUS & Lorentzian',page_icon='📈',layout='wide')
 st.title('📈 Banker Fund & Supertrend & NOSTRADAMUS & Lorentzian Tarayıcı')
 st.caption('NASDAQ · NYSE · Almanya · BIST | Güncel mum dahil')
@@ -38,7 +38,7 @@ def display_rows(df):
     df['Yahoo Finance']=df.Hisse.map(lambda s: 'https://finance.yahoo.com/quote/'+quote(s,safe=''))
     venues={'BIST':'BIST','XETRA':'XETR','FRANKFURT':'FWB','BERLIN':'BER','DÜSSELDORF':'DUS','HAMBURG':'HAM','HANNOVER':'HAN','MÜNCHEN':'MUN','STUTTGART':'STU'}
     df['TradingView']=[ 'https://www.tradingview.com/chart/?symbol='+quote(venues.get(e,e)+':'+(s.rsplit('.',1)[0] if e in venues else s.replace('-','.')),safe='') for s,e in zip(df.Hisse,df.Borsa)]
-    extra_cols=[c for c in ['Zaman dilimi','Sinyal yönü','Giriş','Stop Loss','TP1','TP2','TP3','ML geçmiş mum','Aday yönü','AL puanı','SAT puanı','Banker Fund','ML puanı','Haftalık trend','Günlük trend','NOSTRADAMUS','Lorentzian','MASTER açıklama'] if c in df.columns]
+    extra_cols=[c for c in ['Zaman dilimi','Sinyal yönü','Giriş','Stop Loss','TP1','TP2','TP3','ML geçmiş mum','Aday yönü','AL puanı','SAT puanı','Banker Fund','ML puanı','Haftalık trend','Günlük trend','NOSTRADAMUS','Lorentzian','MASTER açıklama','BB Alt 2','BB Alt 3','BB SMA 20'] if c in df.columns]
     return df[['Şirket adı','Borsa','Durum','Değer','Son fiyat','Day Trade','Ort. günlük hacim','Para birimi','RVOL (tam gün bazlı)','Veri zamanı','TradingView','Yahoo Finance','Hata']+extra_cols]
 
 links={'TradingView':st.column_config.LinkColumn('TradingView',display_text='Grafik aç'),'Yahoo Finance':st.column_config.LinkColumn('Yahoo Finance',display_text='Bilgi aç')}
@@ -61,6 +61,9 @@ threshold=st.slider('FUSION minimum puan',40,100,{'Agresif':55,'Dengeli':65,'Se�
 require_volume=st.checkbox('FUSION: yüksek hacim zorunlu',value=False)
 for label,tf in [('4 Saatlik','4H'),('Günlük','1D'),('Haftalık','1W')]:
     if st.button(f'⚡ {label} MASTER SİNYAL ({tf})',key='master'+tf,use_container_width=True): mode=('MASTER',tf)
+st.subheader('Bollinger — SMA 20 / Alt bant 2–3 STD')
+for label,tf in [('4 Saatlik','4H'),('Günlük','1D'),('Haftalık','1W')]:
+    if st.button(f'🔎 {label} Bollinger Tara ({tf})',key='bb'+tf,use_container_width=True): mode=('Bollinger',tf)
 if mode:
     kind,tf=mode; symbols=[]; warnings=[]; names={}
     if any(m in markets for m in ['NASDAQ','NYSE']):
@@ -126,6 +129,8 @@ if mode:
                         hit,val,details=master_fusion(daily,candles,tf,e,row,threshold,require_volume); row.update(details)
                     elif kind=='Lorentzian':
                         hit,val,details=lorentzian(candles); row.update(details)
+                    elif kind=='Bollinger':
+                        hit,val,details=bollinger_zone(candles); row.update(details)
                     else: hit,val=supertrend(candles)
                     row.update({'Durum':'Sinyal' if hit else 'Sinyal yok','Değer':round(val,6),'Son fiyat':float(candles.Close.iloc[-1]),'Veri zamanı':str(frame.index[-1])})
                 except Exception as exc: row['Hata']=str(exc)[:200]
@@ -144,6 +149,7 @@ if 'results' in st.session_state:
     st.subheader(f'{kind} — {tf}')
     a,b,c,d=st.columns(4); a.metric('Denenen',len(df)); b.metric('Hesaplanan',len(df)-len(errors)); c.metric('Sinyal',len(hits)); d.metric('Hata',len(errors))
     st.caption('Değer: Banker Fund veya Supertrend çizgisi. NOSTRADAMUS hedefleri sinyal mumunun kapanış fiyatı ve ATR14 üzerinden hesaplanır. Güncel mum değişebilir. Veri zamanı sağlayıcının son mumudur.')
+    if kind=='Bollinger': st.caption('Değer = standart sapma cinsinden fiyat konumu. Sinyal = alt bant 3 ile alt bant 2 arasında fiyat; AL önerisi değildir. SMA20, güncel mum dahil.')
     if kind=='Lorentzian': st.caption('Değer = ML puanı (-8 ile +8). Geçmiş mum sayısı veri sağlayıcısına bağlıdır; TradingView ile farklı sinyal oluşabilir. Orijinal göstergede fiyat bazlı TP/SL yoktur.')
     if kind=='MASTER':
         st.caption('Deneysel puan, başarı olasılığı değildir. Güncel mumlar değişebilir. TP1/2/3 = 1/2/3R; geçmiş performans doğrulanmadı.')
