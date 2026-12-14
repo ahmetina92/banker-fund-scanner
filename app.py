@@ -3,10 +3,10 @@ import pandas as pd
 import yfinance as yf
 from urllib.parse import quote
 import streamlit as st
-from scanner_core import us_symbols, german_symbols, turkish_symbols, download_batch, candles_for, calc_fundtrend, supertrend, liquidity, market_cap_rank, nostradamus, lorentzian, master_fusion, binance_symbols, binance_rank, binance_candles
+from scanner_core import us_symbols, german_symbols, turkish_symbols, download_batch, candles_for, calc_fundtrend, supertrend, liquidity, market_cap_rank, nostradamus, lorentzian, master_fusion
 st.set_page_config(page_title='Banker Fund & Supertrend & NOSTRADAMUS & Lorentzian',page_icon='📈',layout='wide')
 st.title('📈 Banker Fund & Supertrend & NOSTRADAMUS & Lorentzian Tarayıcı')
-st.caption('NASDAQ · NYSE · Almanya · BIST · Binance | Güncel mum dahil')
+st.caption('NASDAQ · NYSE · Almanya · BIST | Güncel mum dahil')
 st.warning('Ücretsiz veriler gecikebilir veya eksik olabilir. Almanya otomatik sembol kaynağı resmî API değildir; tüm hisseler garanti edilmez. 4H mumları saatlik veriden oluşturulur ve TradingView ile farklı olabilir.')
 @st.cache_data(ttl=3600,show_spinner=False)
 def get_us(): return us_symbols(with_names=True)
@@ -14,11 +14,9 @@ def get_us(): return us_symbols(with_names=True)
 def get_de(): return german_symbols(with_names=True)
 @st.cache_data(ttl=3600,show_spinner=False)
 def get_tr(): return turkish_symbols()
-@st.cache_data(ttl=3600,show_spinner=False)
-def get_crypto(): return binance_symbols()
 with st.sidebar:
-    markets=st.multiselect('Borsalar',['NASDAQ','NYSE','Almanya','BIST','BINANCE'],default=['NASDAQ','NYSE','Almanya'])
-    top300=st.checkbox('Top 300 tara (hisse: piyasa değeri, Binance: 24s hacim)',value=False)
+    markets=st.multiselect('Borsalar',['NASDAQ','NYSE','Almanya','BIST'],default=['NASDAQ','NYSE','Almanya'])
+    top300=st.checkbox('En büyük 300 şirketi tara (piyasa değeri)',value=False)
     high_only=st.checkbox('Sadece yüksek hacimli sinyalleri göster',value=False)
     batch=st.selectbox('İstek grubu',[5,10,20,30],index=1)
     extra=st.text_input('Ek kontrol hisseleri (virgülle)',placeholder='WDC, SAP.DE, THYAO.IS')
@@ -37,13 +35,13 @@ def display_rows(df):
         if col not in df: df[col]=None
     if 'Şirket adı' not in df: df['Şirket adı']=''
     df['Şirket adı']=df['Şirket adı'].fillna('').replace('', 'İsim bulunamadı')
-    df['Yahoo Finance']=[('https://www.binance.com/en/trade/'+s[:-4]+'_USDT' if e=='BINANCE' else 'https://finance.yahoo.com/quote/'+quote(s,safe='')) for s,e in zip(df.Hisse,df.Borsa)]
+    df['Yahoo Finance']=df.Hisse.map(lambda s: 'https://finance.yahoo.com/quote/'+quote(s,safe=''))
     venues={'BIST':'BIST','XETRA':'XETR','FRANKFURT':'FWB','BERLIN':'BER','DÜSSELDORF':'DUS','HAMBURG':'HAM','HANNOVER':'HAN','MÜNCHEN':'MUN','STUTTGART':'STU'}
     df['TradingView']=[ 'https://www.tradingview.com/chart/?symbol='+quote(venues.get(e,e)+':'+(s.rsplit('.',1)[0] if e in venues else s.replace('-','.')),safe='') for s,e in zip(df.Hisse,df.Borsa)]
     extra_cols=[c for c in ['Zaman dilimi','Sinyal yönü','Giriş','Stop Loss','TP1','TP2','TP3','ML geçmiş mum','Aday yönü','AL puanı','SAT puanı','Banker Fund','ML puanı','Haftalık trend','Günlük trend','NOSTRADAMUS','Lorentzian','MASTER açıklama'] if c in df.columns]
     return df[['Şirket adı','Borsa','Durum','Değer','Son fiyat','Day Trade','Ort. günlük hacim','Para birimi','RVOL (tam gün bazlı)','Veri zamanı','TradingView','Yahoo Finance','Hata']+extra_cols]
 
-links={'TradingView':st.column_config.LinkColumn('TradingView',display_text='Grafik aç'),'Yahoo Finance':st.column_config.LinkColumn('Yahoo / Binance',display_text='Bilgi aç')}
+links={'TradingView':st.column_config.LinkColumn('TradingView',display_text='Grafik aç'),'Yahoo Finance':st.column_config.LinkColumn('Yahoo Finance',display_text='Bilgi aç')}
 mode=None
 st.subheader('Banker Fund — değer < 5')
 for label,tf in [('Günlük','1D'),('Haftalık','1W')]:
@@ -81,18 +79,14 @@ if mode:
         try:
             tr,err,tr_names=get_tr(); names.update(tr_names); symbols.extend(tr); warnings.extend(err)
         except Exception as exc: warnings.append('BIST liste hatası: '+str(exc))
-    if 'BINANCE' in markets:
-        try:
-            crypto,crypto_names=get_crypto(); symbols.extend(crypto); names.update(crypto_names)
-        except Exception as exc: warnings.append('Binance liste hatası: '+str(exc))
     symbols=list(dict.fromkeys(symbols))
     if top300:
         selected=[]
         for m in markets:
-            pool=[x for x in symbols if (x[1]==m if m!='Almanya' else x[1] not in ('NASDAQ','NYSE','BIST','BINANCE'))]
+            pool=[x for x in symbols if (x[1]==m if m!='Almanya' else x[1] not in ('NASDAQ','NYSE','BIST'))]
             try:
-                ranked=binance_rank(pool) if m=='BINANCE' else market_cap_rank(pool,m)
-                if len(ranked)<300: warnings.append(f'{m}: sıralamayla eşleşen {len(ranked)} şirket bulundu; 300 garanti değil.')
+                ranked=market_cap_rank(pool,m)
+                if len(ranked)<300: warnings.append(f'{m}: piyasa değeriyle eşleşen {len(ranked)} şirket bulundu; 300 garanti değil.')
                 selected.extend(ranked)
             except Exception as exc: warnings.append(f'{m}: piyasa değeri sıralaması alınamadı; bu piyasa atlandı: {exc}')
         symbols=selected
@@ -106,28 +100,19 @@ if mode:
     for ti,tf in enumerate(timeframes):
         for offset in range(0,len(symbols),batch):
             group=symbols[offset:offset+batch]; error=None
-            stocks=list(dict.fromkeys(s for s,e in group if e!='BINANCE'))
-            try: frames=download_batch(stocks,period=('730d' if tf=='4H' else 'max') if kind in ('Lorentzian','MASTER') else ('60d' if tf=='4H' else '3y' if tf=='1W' else '9mo'),interval='1h' if tf=='4H' else '1d') if stocks else {}
+            try: frames=download_batch(list(dict.fromkeys(s for s,e in group)),period=('730d' if tf=='4H' else 'max') if kind in ('Lorentzian','MASTER') else ('60d' if tf=='4H' else '3y' if tf=='1W' else '9mo'),interval='1h' if tf=='4H' else '1d')
             except Exception as exc: frames={}; error=str(exc)
             daily_frames=frames
             if tf=='4H':
-                try: daily_frames=download_batch(stocks,period='max' if kind=='MASTER' else '3mo',interval='1d') if stocks else {}
+                try: daily_frames=download_batch(list(dict.fromkeys(s for s,e in group)),period='max' if kind=='MASTER' else '3mo',interval='1d')
                 except Exception: daily_frames={}
-            crypto_errors={}
-            for s,e in group:
-                if e!='BINANCE': continue
-                try:
-                    long=kind in ('Lorentzian','MASTER')
-                    daily_frames[s]=binance_candles(s,'1d', min(6000, 7*2001) if tf=='1W' and long else 2001 if long else 730 if tf=='1W' else 300)
-                    frames[s]=binance_candles(s,'4h',2001 if long else 360) if tf=='4H' else daily_frames[s]
-                except Exception as exc: crypto_errors[s]=str(exc)
             for s,e in group:
                 row={'Hisse':s,'Şirket adı':names.get(s,''),'Borsa':e,'Durum':'Hata','Değer':None,'Son fiyat':None,'Veri zamanı':None,'Hata':'','Zaman dilimi':tf}
                 row.update(liquidity(daily_frames.get(s),e))
-                row['Para birimi']='USDT' if e=='BINANCE' else 'USD' if e in ('NASDAQ','NYSE') else 'TRY' if e=='BIST' else 'EUR'
+                row['Para birimi']='USD' if e in ('NASDAQ','NYSE') else 'TRY' if e=='BIST' else 'EUR'
                 try:
                     frame=frames.get(s)
-                    if frame is None or frame.empty: raise ValueError(crypto_errors.get(s) or error or 'Veri alınamadı')
+                    if frame is None or frame.empty: raise ValueError(error or 'Veri alınamadı')
                     candles=candles_for(frame,tf,e)
                     if kind=='Banker Fund':
                         val=calc_fundtrend(candles)
@@ -163,9 +148,9 @@ if 'results' in st.session_state:
     if kind=='MASTER':
         st.caption('Deneysel puan, başarı olasılığı değildir. Güncel mumlar değişebilir. TP1/2/3 = 1/2/3R; geçmiş performans doğrulanmadı.')
         hits=hits.sort_values('Değer',ascending=False)
-    query=st.text_input("Şirket / coin adına göre sinyal ara")
+    query=st.text_input("Şirket adına göre sinyal ara")
     if high_only and 'Day Trade' in hits: hits=hits[hits['Day Trade'].isin(['Uygun','Çok yüksek'])]
-    st.caption('Hacim: önceki 20 günlük kapanış × lot ortalaması; RVOL bugünkü hacim / önceki 20 tam gün ortalaması (seans saatine göre düzeltilmez). BIST için sabit eşikler: 500 milyon TL çok yüksek, 100 milyon TL uygun, 20 milyon TL orta; altı düşük. Bunlar yaklaşık tarama eşikleridir. Spread ölçülmez. Binance: USDT eşikleri 50/10/2 milyon; Top 300 son 24 saat USDT işlem hacmine göre. Top 300 her seçili piyasa için ayrı; ek kontrol kodları bu modda kapalıdır.')
+    st.caption('Hacim: önceki 20 günlük kapanış × lot ortalaması; RVOL bugünkü hacim / önceki 20 tam gün ortalaması (seans saatine göre düzeltilmez). BIST için sabit eşikler: 500 milyon TL çok yüksek, 100 milyon TL uygun, 20 milyon TL orta; altı düşük. Bunlar yaklaşık tarama eşikleridir. Spread ölçülmez. Top 300 her seçili piyasa için ayrı; ek kontrol kodları bu modda kapalıdır.')
     shown=display_rows(hits)
     shown=shown[shown["Şirket adı"].str.contains(query,case=False,regex=False)]
     st.dataframe(shown,hide_index=True,use_container_width=True,column_config=links)
