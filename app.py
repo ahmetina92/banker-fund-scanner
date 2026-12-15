@@ -354,7 +354,7 @@ def lorentzian(df):
             if signal!=old and signal==1 and kernel[j]>kernel[j-1]: direction='AL'
             if signal!=old and signal==-1 and kernel[j]<kernel[j-1]: direction='SAT'
             hit=bool(direction)
-    return hit,float(score),{'Sinyal yönü':direction,'Giriş':float(c[-1]) if hit else None,'ML geçmiş mum':n}
+    return hit,float(score),{'Sinyal yönü':direction,'Giriş':float(c[-1]) if hit else None,'ML geçmiş mum':n,'ML güncel yön': 'AL' if signal==1 else 'SAT' if signal==-1 else 'Nötr'}
 
 
 def master_fusion(daily, primary, tf, exchange, volume, threshold=65, require_volume=False):
@@ -432,42 +432,51 @@ def bollinger_zone(df, length=20):
 
 DUAL_NAMES = ['Banker Fund','Supertrend PRO','NOSTRADAMUS','Lorentzian','Bollinger']
 
-def dual_signal(candles, exchange, selected, window=3, distance=0.5, categories=ST_CATEGORIES):
+def dual_signal(candles, exchange, selected, window=3, distance=0.5, categories=ST_CATEGORIES, scan_mode='Onaylı AL'):
     from itertools import combinations
-    events={}; failures=[]
+    events={}; failures=[]; trends={}
     for name in selected:
-        found=None
         try:
-            for age in range(window):
-                f=candles if age==0 else candles.iloc[:-age]
+            if name in ('Banker Fund','Bollinger'):
                 if name=='Banker Fund':
-                    value=calc_fundtrend(f)
-                    if not np.isfinite(value): raise ValueError('Yetersiz mum')
-                    hit=value<5; direction='DESTEK'; desc=f'{value:.2f}'
-                elif name=='Bollinger':
-                    hit,value,_=bollinger_zone(f); direction='DESTEK'; desc=f'{value:.2f} STD'
-                elif name=='Supertrend PRO':
-                    hit,_,d=supertrend_pro(f,None,exchange,categories,distance)
-                    desc=d['ST kategori']; direction='ERKEN' if desc in ('Çok yakın','Hazırlanıyor','Pullback') else 'AL'
+                    value=calc_fundtrend(candles); hit=np.isfinite(value) and value<5; desc=f'{value:.2f}'
                 else:
-                    hit,_,d=(nostradamus(f) if name=='NOSTRADAMUS' else lorentzian(f))
-                    direction=d['Sinyal yönü']; desc=direction
-                if hit:
-                    found=(direction,age,desc); break
+                    hit,value,_=bollinger_zone(candles); desc=f'{value:.2f} STD'
+                if hit: events[name]=('DESTEK',0,desc)
+                continue
+            if name=='Supertrend PRO':
+                hit,_,d=supertrend_pro(candles,None,exchange,categories,distance)
+                trends[name]=d['ST trend']; cat=d['ST kategori']
+                if scan_mode=='Erken fırsat' and hit and cat in ('Çok yakın','Hazırlanıyor'):
+                    events[name]=('ERKEN',0,f"{cat}, {d['ST uzaklık ATR']} ATR")
+                elif scan_mode=='Onaylı AL' and d['ST trend']=='AL':
+                    age=d['ST AL mum yaşı']
+                    if age is not None and age<window and ('Yeni AL' if age==0 else 'Taze AL') in categories:
+                        events[name]=('AL',age,'Yeni AL' if age==0 else 'Taze AL')
+                    elif hit and cat=='Pullback': events[name]=('AL',0,'Pullback (yeşil trend)')
+                continue
+            fn=nostradamus if name=='NOSTRADAMUS' else lorentzian
+            hit,val,d=fn(candles)
+            trend=('AL' if candles.Close.iloc[-1]>val else 'SAT') if name=='NOSTRADAMUS' else d['ML güncel yön']
+            trends[name]=trend
+            if trend!='AL': continue
+            for age in range(window):
+                h,v,detail=(hit,val,d) if age==0 else fn(candles.iloc[:-age])
+                if h:
+                    if detail['Sinyal yönü']=='AL': events[name]=('AL',age,f'AL ({v:.2f})')
+                    break
         except (ValueError,IndexError,KeyError) as exc:
             failures.append(name+': '+str(exc))
-        if found is not None: events[name]=found
-    pairs=[]; directions=set(); matched=set()
+    pairs=[]; matched=set()
     for a,b in combinations(selected,2):
         if a not in events or b not in events: continue
         x,y=events[a][0],events[b][0]
-        if 'SAT' in (x,y) and (x!='SAT' or y!='SAT'): continue
-        label='SAT' if x==y=='SAT' else 'ERKEN UYARI' if 'ERKEN' in (x,y) else 'AL TEYİDİ' if 'AL' in (x,y) else 'DİP BÖLGESİ'
-        pairs.append(a+' + '+b+' ('+label+')'); directions.add(label); matched.update((a,b))
+        ok=(scan_mode=='Onaylı AL' and 'AL' in (x,y) and 'ERKEN' not in (x,y)) or (scan_mode=='Erken fırsat' and 'ERKEN' in (x,y)) or (scan_mode=='Dip avcısı' and x==y=='DESTEK')
+        if ok: pairs.append(a+' + '+b); matched.update((a,b))
     if not pairs and failures: raise ValueError('; '.join(failures))
-    details={'DUAL eşleşme':len(matched),'DUAL kombinasyon':'; '.join(pairs),'Sinyal yönü':', '.join(sorted(directions)), 'DUAL veri uyarısı':'; '.join(failures)}
+    details={'DUAL mod':scan_mode,'DUAL eşleşme':len(matched),'DUAL kombinasyon':'; '.join(pairs),'Sinyal yönü':scan_mode if pairs else '', 'DUAL güncel trend':'; '.join(k+': '+v for k,v in trends.items()),'DUAL veri uyarısı':'; '.join(failures)}
     for name in DUAL_NAMES:
-        details['DUAL '+name]=f'{events[name][2]} ({events[name][1]} mum önce)' if name in events else '—'
+        details['DUAL '+name]=f'{events[name][2]} ({events[name][1]} mum önce)' if name in matched else '—'
     return bool(pairs),len(matched),details
 
 # Streamlit arayuzu
@@ -477,7 +486,7 @@ import yfinance as yf
 from urllib.parse import quote
 import streamlit as st
 st.set_page_config(page_title='Banker Fund & Supertrend & NOSTRADAMUS & Lorentzian',page_icon='📈',layout='wide')
-st.title('📈 Hisse Tarayıcı — DUAL SIGNAL PRO / 20 Tarama')
+st.title('📈 Hisse Tarayıcı — DUAL SIGNAL PRO V2 / 20 Tarama')
 st.caption('NASDAQ · NYSE · Almanya · BIST | Güncel mum dahil | SUPER TREND PRO V1')
 st.warning('Ücretsiz veriler gecikebilir veya eksik olabilir. Almanya otomatik sembol kaynağı resmî API değildir; tüm hisseler garanti edilmez. 4H mumları saatlik veriden oluşturulur ve TradingView ile farklı olabilir.')
 @st.cache_data(ttl=3600,show_spinner=False)
@@ -511,6 +520,9 @@ def display_rows(df):
     venues={'BIST':'BIST','XETRA':'XETR','FRANKFURT':'FWB','BERLIN':'BER','DÜSSELDORF':'DUS','HAMBURG':'HAM','HANNOVER':'HAN','MÜNCHEN':'MUN','STUTTGART':'STU'}
     df['TradingView']=[ 'https://www.tradingview.com/chart/?symbol='+quote(venues.get(e,e)+':'+(s.rsplit('.',1)[0] if e in venues else s.replace('-','.')),safe='') for s,e in zip(df.Hisse,df.Borsa)]
     extra_cols=[c for c in ['Zaman dilimi','Sinyal yönü','Giriş','Stop Loss','TP1','TP2','TP3','ML geçmiş mum','Aday yönü','AL puanı','SAT puanı','Banker Fund','ML puanı','Haftalık trend','Günlük trend','NOSTRADAMUS','Lorentzian','MASTER açıklama','BB Alt 2','BB Alt 3','BB SMA 20','ST kategori','ST uzaklık %','ST uzaklık ATR','ST AL mum yaşı','ST trend','DUAL eşleşme','DUAL kombinasyon','DUAL veri uyarısı']+['DUAL '+n for n in DUAL_NAMES] if c in df.columns]
+    if 'DUAL mod' in df.columns:
+        front=['Şirket adı','Borsa','DUAL mod','DUAL kombinasyon','DUAL güncel trend']+['DUAL '+n for n in DUAL_NAMES]
+        return df[front+[c for c in ['Durum','Değer','Son fiyat','Day Trade','Ort. günlük hacim','Para birimi','RVOL (tam gün bazlı)','Veri zamanı','TradingView','Yahoo Finance','Hata']+extra_cols if c not in front]]
     return df[['Şirket adı','Borsa','Durum','Değer','Son fiyat','Day Trade','Ort. günlük hacim','Para birimi','RVOL (tam gün bazlı)','Veri zamanı','TradingView','Yahoo Finance','Hata']+extra_cols]
 
 links={'TradingView':st.column_config.LinkColumn('TradingView',display_text='Grafik aç'),'Yahoo Finance':st.column_config.LinkColumn('Yahoo Finance',display_text='Bilgi aç')}
@@ -540,6 +552,7 @@ st.subheader('Bollinger — SMA 20 / Alt bant 2–3 STD')
 for label,tf in [('4 Saatlik','4H'),('Günlük','1D'),('Haftalık','1W')]:
     if st.button(f'🔎 {label} Bollinger Tara ({tf})',key='bb'+tf,use_container_width=True): mode=('Bollinger',tf)
 st.subheader('DUAL SIGNAL PRO — İkili indikatör eşleşmesi')
+dual_scan_mode=st.radio('DUAL sinyal modu',['Onaylı AL','Erken fırsat','Dip avcısı'],horizontal=True)
 dual_mode=st.radio('DUAL tarama tipi',['İki indikatör seç','Tüm kombinasyonlar'],horizontal=True)
 if dual_mode=='İki indikatör seç':
     dual_a=st.selectbox('Birinci indikatör',DUAL_NAMES)
@@ -548,7 +561,7 @@ if dual_mode=='İki indikatör seç':
 else:
     dual_selected=DUAL_NAMES
 dual_window=st.radio('DUAL sinyal aralığı (mum)',[1,3,5],index=1,horizontal=True)
-st.caption('Aynı zaman diliminde son N mum; güncel mum dahil. Dip ve erken uyarı koşulları kesin AL değildir. Supertrend ayarları yukarıdan alınır.')
+st.caption('AL sinyalleri son N mumda ve güncel trend AL olmalı. Dip ve erken yaklaşım koşulları güncel mumda aranır. Dip avcısı: Banker Fund + Bollinger. Erken fırsat: Supertrend yaklaşımı + diğer koşul.')
 for label,tf in [('4 Saatlik','4H'),('Günlük','1D'),('Haftalık','1W')]:
     if st.button(f'🔎 {label} DUAL PRO ({tf})',key='dual'+tf,use_container_width=True): mode=('DUAL',tf)
 
@@ -618,7 +631,7 @@ if mode:
                     elif kind=='Lorentzian':
                         hit,val,details=lorentzian(candles); row.update(details)
                     elif kind=='DUAL':
-                        hit,val,details=dual_signal(candles,e,dual_selected,dual_window,st_distance,st_categories); row.update(details)
+                        hit,val,details=dual_signal(candles,e,dual_selected,dual_window,st_distance,st_categories,dual_scan_mode); row.update(details)
                     elif kind=='Bollinger':
                         hit,val,details=bollinger_zone(candles); row.update(details)
                     else: hit,val,details=supertrend_pro(candles,daily_frames.get(s),e,st_categories,st_distance); row.update(details)
@@ -640,7 +653,7 @@ if 'results' in st.session_state:
     a,b,c,d=st.columns(4); a.metric('Denenen',len(df)); b.metric('Hesaplanan',len(df)-len(errors)); c.metric('Sinyal',len(hits)); d.metric('Hata',len(errors))
     st.caption('Değer: Banker Fund veya Supertrend çizgisi. NOSTRADAMUS hedefleri sinyal mumunun kapanış fiyatı ve ATR14 üzerinden hesaplanır. Güncel mum değişebilir. Veri zamanı sağlayıcının son mumudur.')
     if kind=='DUAL':
-        st.caption('Değer = eşleşen farklı indikatör sayısı. Eşleşmeler geçmiş mumlarda oluşmuş olabilir; güncel AL garantisi değildir.')
+        st.caption('Değer = eşleşen farklı indikatör sayısı. AL modu güncel trendi kontrol eder. Dip ve erken fırsat güncel koşullardır; kesin AL değildir.')
         hits=hits.sort_values('Değer',ascending=False)
     if kind=='Supertrend':
         st.caption('Yeni/Taze AL dışındaki kategoriler kesin AL sinyali değildir. Uzaklık güncel Supertrend çizgisine göre hesaplanır; haftalık trend bilgi amaçlıdır.')
