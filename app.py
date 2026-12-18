@@ -639,6 +639,12 @@ PRO_FIELDS={
  'FFO':('income','FundsFromOperations','FFO')}
 
 
+def pro_field_key(label):
+    # yfinance properties commonly use pretty=True (e.g. "Total Revenue").
+    # Canonicalize both formats without assuming different financial concepts are aliases.
+    return ''.join(ch for ch in str(label).casefold() if ch.isalnum())
+
+
 def pro_financial_history(tables,now=None):
     now=pd.Timestamp.today().normalize() if now is None else pd.Timestamp(now).tz_localize(None).normalize()
     clean={}; dates=set()
@@ -650,24 +656,34 @@ def pro_financial_history(tables,now=None):
                     date=pd.Timestamp(col).tz_localize(None).normalize()
                     if date<=now and date.year>=1900: mapping[date]=col; dates.add(date)
                 except (TypeError,ValueError):pass
-        clean[key]=(df,mapping)
+        labels={}
+        if isinstance(df,pd.DataFrame):
+            for i,label in enumerate(df.index):labels.setdefault(pro_field_key(label),[]).append(i)
+        clean[key]=(df,mapping,labels)
     result=[]
     for date in sorted(dates,reverse=True):
         row={'Mali dönem':date.strftime('%Y-%m-%d')}
         for field,(table,*aliases) in PRO_FIELDS.items():
-            df,mapping=clean.get(table,(None,{})); val=np.nan
+            df,mapping,labels=clean.get(table,(None,{},{})); val=np.nan
             if date in mapping:
                 for alias in aliases:
-                    if alias in df.index:
-                        val=pro_num(df.loc[alias,mapping[date]])
+                    matches=labels.get(pro_field_key(alias),[])
+                    if len(matches)==1:
+                        val=pro_num(df.iloc[matches[0]][mapping[date]])
                         if np.isfinite(val):break
+                    elif len(matches)>1:
+                        # Conflicting duplicate row names are not silently merged.
+                        exact=[i for i in matches if str(df.index[i])==alias]
+                        if len(exact)==1:
+                            val=pro_num(df.iloc[exact[0]][mapping[date]])
+                            if np.isfinite(val):break
             row[field]=val
         if not np.isfinite(row['Serbest nakit akışı']) and np.isfinite(row['İşletme nakit akışı']) and np.isfinite(row['Yatırım harcaması']):
             row['Serbest nakit akışı']=row['İşletme nakit akışı']-abs(row['Yatırım harcaması'])
         row['Net borç']=row['Toplam borç']-row['Nakit']
         row['Net marj %']=100*pro_ratio(row['Net kâr'],row['Gelir'])
         row['ROE (dönem sonu) %']=100*pro_ratio(row['Net kâr'],row['Özkaynak'])
-        result.append(row)
+        if any(np.isfinite(row[k]) for k in PRO_FIELDS):result.append(row)
     return pd.DataFrame(result,columns=['Mali dönem',*PRO_FIELDS,'Net borç','Net marj %','ROE (dönem sonu) %'])
 
 
@@ -675,12 +691,26 @@ def pro_fetch_financial(symbol):
     t=yf.Ticker(symbol); issues=[]; tables={}
     try: info=t.get_info() or {}
     except Exception as exc: info={};issues.append('Şirket bilgisi: '+str(exc)[:150])
-    for key,attr in [('income','income_stmt'),('balance','balance_sheet'),('cash','cashflow')]:
-        try:
-            df=getattr(t,attr);tables[key]=df
-            if df is None or df.empty:issues.append(attr+': veri yok')
-        except Exception as exc: issues.append(attr+': '+str(exc)[:150])
-    return info,pro_financial_history(tables),issues
+    for key,attr,methods in [('income','income_stmt',('get_income_stmt',)),('balance','balance_sheet',('get_balance_sheet',)),('cash','cashflow',('get_cash_flow','get_cashflow'))]:
+        df=None; errors=[]
+        for method in methods:
+            try:
+                candidate=getattr(t,method)(pretty=False,freq='yearly')
+                if isinstance(candidate,pd.DataFrame) and not candidate.empty:df=candidate;break
+            except Exception as exc:errors.append(str(exc)[:120])
+        if df is None:
+            try:
+                candidate=getattr(t,attr)
+                if isinstance(candidate,pd.DataFrame) and not candidate.empty:df=candidate
+            except Exception as exc:errors.append(str(exc)[:120])
+        if df is None:issues.append(attr+': veri yok'+(' ('+'; '.join(dict.fromkeys(errors))+')' if errors else ''))
+        else:tables[key]=df
+    hist=pro_financial_history(tables)
+    if tables and hist.empty:issues.append('Mali tablolar geldi ancak tanınan sayısal mali kalem yok.')
+    elif not hist.empty:
+        missing=[x for x in ('Gelir','Net kâr','Özkaynak','Serbest nakit akışı') if not np.isfinite(pro_num(hist.iloc[0][x]))]
+        if missing:issues.append('Son dönemin eksik mali kalemleri: '+', '.join(missing))
+    return info,hist,issues
 
 
 def pro_sector(info):
@@ -817,7 +847,7 @@ def value_record(symbol,exchange,market,rank,name,info,hist,issues,now=None):
     model=pro_sector(info); sector=str(info.get('sector') or 'Bilinmiyor'); industry=str(info.get('industry') or 'Bilinmiyor')
     ev=model=='Faaliyet şirketi' and (sector.lower() in ('industrials','utilities','energy','basic materials') or any(k in industry.lower() for k in ('telecom','railroad','airline','steel','automotive')))
     method='P/B' if model=='Finans' else 'P/FFO' if model=='REIT' else ('EV/EBITDA' if ev else 'F/K') if model=='Faaliyet şirketi' else 'Yok'
-    rec={'Hisse':symbol,'Şirket adı':info.get('longName') or info.get('shortName') or name or symbol,'Borsa':exchange,'Piyasa':market,'Piyasa değeri sırası':rank,'Sektör':sector,'Alt sektör':industry,'Model':model,'Yöntem':method,'Mali dönem':'','Rapor para birimi':info.get('financialCurrency'),'İşlem para birimi':info.get('currency'),'Son fiyat':pro_num(info.get('currentPrice',info.get('regularMarketPrice'))),'Çarpan':np.nan,'Gelir büyümesi %':np.nan,'Kâr/FFO büyümesi %':np.nan,'ROE %':np.nan,'FCF marjı %':np.nan,'Net borç / EBITDA':np.nan,'Net kâr':np.nan,'Özkaynak':np.nan,'FFO':np.nan,'Uygun veri':False,'Kalite koşulu':False,'Veri notu':'; '.join(issues)}
+    rec={'Hisse':symbol,'Şirket adı':info.get('longName') or info.get('shortName') or name or symbol,'Borsa':exchange,'Piyasa':market,'Piyasa değeri sırası':rank,'Sektör':sector,'Alt sektör':industry,'Model':model,'Yöntem':method,'Mali dönem':'','Rapor para birimi':info.get('financialCurrency'),'İşlem para birimi':info.get('currency'),'Son fiyat':pro_num(info.get('currentPrice',info.get('regularMarketPrice'))),'Çarpan':np.nan,'Çarpan kaynağı':'','Gelir büyümesi %':np.nan,'Kâr/FFO büyümesi %':np.nan,'ROE %':np.nan,'FCF marjı %':np.nan,'Net borç / EBITDA':np.nan,'Net kâr':np.nan,'Özkaynak':np.nan,'FFO':np.nan,'Uygun veri':False,'Kalite koşulu':False,'Veri notu':'; '.join(issues)}
     notes=list(issues)
     def fail(reason):notes.append(reason);rec['Veri notu']='; '.join(notes);return rec
     if info.get('quoteType') not in (None,'EQUITY') or method=='Yok':return fail('Sektöre uygun değerleme yok / hisse dışı enstrüman')
@@ -838,9 +868,21 @@ def value_record(symbol,exchange,market,rank,name,info,hist,issues,now=None):
     else:
         same=info.get('financialCurrency') and info.get('financialCurrency')==info.get('currency')
         multiple=pro_ratio(pro_num(info.get('marketCap')),ffo) if same else np.nan
-    rec['Çarpan']=multiple
+    source='Yıllık (piyasa değeri / FFO)' if method=='P/FFO' else 'Yahoo güncel çarpan'
+    if (not np.isfinite(multiple) or multiple<=0) and method!='P/FFO':
+        currency_ok=bool(info.get('financialCurrency') and info.get('financialCurrency')==info.get('currency'))
+        cap=pro_num(info.get('marketCap')); annual=np.nan
+        if currency_ok and cap>0:
+            if method=='F/K':annual=pro_ratio(cap,ni)
+            elif method=='P/B':annual=pro_ratio(cap,eq)
+            elif method=='EV/EBITDA':
+                ev_current=pro_num(info.get('enterpriseValue'))
+                if ev_current>0:annual=pro_ratio(ev_current,ebitda)
+        if np.isfinite(annual) and annual>0:
+            multiple=annual;source='Yıllık (hesaplanan)';notes.append('Hazır çarpan yok; rapor ve işlem para birimi eşleşen yıllık değerlerden hesaplandı.')
+    rec['Çarpan']=multiple;rec['Çarpan kaynağı']=source if np.isfinite(multiple) and multiple>0 else '' 
     # No fabricated metrics and no rankings on a negative denominator.
-    if not np.isfinite(multiple) or multiple<=0:return fail('Pozitif geçerli '+method+' çarpanı yok')
+    if not np.isfinite(multiple) or multiple<=0:return fail('Pozitif geçerli '+method+' çarpanı yok (gerekli mali kalem veya piyasa değeri eksik/negatif olabilir)')
     if model=='REIT':required=[growth,earn_growth,ffo,eq,leverage]; quality=ffo>0 and eq>0 and leverage<=6
     elif model=='Finans':required=[growth,earn_growth,roe,ni,eq];quality=ni>0 and eq>0 and roe>0;notes.append('Finans: sermaye yeterliliği, riskli krediler ve karşılıklar teyit edilmedi.')
     else:required=[growth,earn_growth,roe,ni,eq,margin,leverage];quality=ni>0 and eq>0 and roe>0 and margin>0 and leverage<=4
@@ -862,7 +904,7 @@ def value_rank(records,min_discount=10.,min_score=60.):
     for i,r in df.iterrows():
         df.loc[i,'Durum']='Veri eksik / uygun değil' if not r['Uygun veri'] else 'Akran yetersiz'
         if not r['Uygun veri']:continue
-        base=eligible[(eligible['Piyasa']==r['Piyasa'])&(eligible['Yöntem']==r['Yöntem'])&(eligible.index!=i)]
+        base=eligible[(eligible['Piyasa']==r['Piyasa'])&(eligible['Yöntem']==r['Yöntem'])&(eligible['Çarpan kaynağı']==r['Çarpan kaynağı'])&(eligible.index!=i)]
         peers=base[base['Alt sektör']==r['Alt sektör']] if r['Alt sektör']!='Bilinmiyor' else base.iloc[:0]
         level='Alt sektör'
         if len(peers)<5:peers=base[base['Sektör']==r['Sektör']];level='Sektör (aynı yöntem)'
@@ -911,7 +953,7 @@ import yfinance as yf
 from urllib.parse import quote
 import streamlit as st
 st.set_page_config(page_title='Banker Fund & Supertrend & NOSTRADAMUS & Lorentzian',page_icon='📈',layout='wide')
-st.title('📈 Hisse Tarayıcı — DUAL PRO V2 + INVESTMENT PRO / BİLANÇO FIRSAT PRO')
+st.title('📈 Hisse Tarayıcı — DUAL PRO V2 + INVESTMENT PRO / BİLANÇO FIRSAT PRO V2')
 st.caption('NASDAQ · NYSE · Almanya · BIST | Güncel mum dahil | SUPER TREND PRO V1')
 st.warning('Ücretsiz veriler gecikebilir veya eksik olabilir. Almanya otomatik sembol kaynağı resmî API değildir; tüm hisseler garanti edilmez. 4H mumları saatlik veriden oluşturulur ve TradingView ile farklı olabilir.')
 @st.cache_data(ttl=3600,show_spinner=False)
@@ -952,6 +994,9 @@ def display_rows(df):
 
 links={'TradingView':st.column_config.LinkColumn('TradingView',display_text='Grafik aç'),'Yahoo Finance':st.column_config.LinkColumn('Yahoo Finance',display_text='Bilgi aç')}
 # --- Ayrı, teknik sinyal gerektirmeyen bilanço taraması ---
+if st.session_state.get('value_job') and st.session_state['value_job'].get('schema')!=2:
+    st.session_state.pop('value_job',None)
+    st.session_state.pop('value_detail',None)
 st.subheader('BİLANÇO FIRSAT PRO — En büyük 300 şirket')
 st.caption('Seçili her borsada piyasa değerine göre ilk 300 şirketi değerlendirir. Teknik tarama veya AL sinyali gerekmez. Puan gelecekteki getiri tahmini değil, araştırma amaçlı göreli sıralamadır.')
 with st.expander('Bilanço tarama ayarları',expanded=True):
@@ -959,8 +1004,27 @@ with st.expander('Bilanço tarama ayarları',expanded=True):
     with vc1:value_min_discount=st.number_input('En az akran iskontosu (%)',0.,70.,10.,5.,key='value_discount')
     with vc2:value_min_score=st.number_input('En az fırsat puanı',0.,100.,60.,5.,key='value_min_score')
     with vc3:value_batch=st.selectbox('Finansal analiz çalışma grubu',[0,25,50,100],format_func=lambda n:'Tüm ilk 300 (her seçili borsa)' if n==0 else f'Her çalıştırmada {n} şirket',key='value_batch')
-    st.caption('Puan: %40 pozitif değerleme çarpanında göreli ucuzluk, %35 kârlılık/bilanço kalitesi, %25 gerçekleşmiş büyüme. En az 5 aynı yöntemli akran gerekir (finans ve GYO için aynı alt sektör). Net kâr ve özkaynak pozitif; faaliyet şirketlerinde pozitif FCF ve net borç/EBITDA ≤ 4; REIT için pozitif FFO ve net borç/EBITDA ≤ 6; gelir büyümesi pozitif ve kâr/FFO büyümesi negatif olmamalı. Bunlar deneysel filtrelerdir.')
+    st.caption('Puan: %40 pozitif değerleme çarpanında göreli ucuzluk, %35 kârlılık/bilanço kalitesi, %25 gerçekleşmiş büyüme. En az 5 aynı yöntem ve çarpan kaynağına sahip akran gerekir (finans ve GYO için aynı alt sektör). Net kâr ve özkaynak pozitif; faaliyet şirketlerinde pozitif FCF ve net borç/EBITDA ≤ 4; REIT için pozitif FFO ve net borç/EBITDA ≤ 6; gelir büyümesi pozitif ve kâr/FFO büyümesi negatif olmamalı. Bunlar deneysel filtrelerdir.')
     st.caption('Kaynak: TradingView piyasa değeri sıralaması ve Yahoo Finance yıllık mali tablolar/çarpanlar. Ücretsiz serviste eksik veriler ve gecikmeler olabilir. 300 şirket uzun sürebilir; gerekirse 25–50 şirketlik gruplar kullanın. Sonuçlar bu oturumda birikir.')
+    with st.expander('🔧 Tek şirket veri kontrolü — önce bunu deneyin'):
+        default_symbol={'NASDAQ':'AAPL','NYSE':'JPM','Almanya':'SAP.DE','BIST':'THYAO.IS'}.get(markets[0],'AAPL') if markets else 'AAPL'
+        test_symbol=st.text_input('Kontrol edilecek Yahoo Finance sembolü',value=default_symbol,key='value_test_symbol').strip().upper()
+        if st.button('Finansal veri kontrolü yap',key='value_test_button'):
+            if not test_symbol:st.error('Bir sembol girin.')
+            else:
+                try:
+                    with st.spinner('Yıllık mali tablolar kontrol ediliyor…'):
+                        ti,th,te=pro_fetch_financial(test_symbol)
+                    st.session_state['value_test_result']=(test_symbol,ti,th,te)
+                except Exception as exc:st.error('Finansal veri kontrolü: '+str(exc)[:250])
+        if 'value_test_result' in st.session_state:
+            ts,ti,th,te=st.session_state['value_test_result']
+            st.write(ti.get('longName') or ts)
+            if not th.empty and np.isfinite(pro_num(th.iloc[0]['Net kâr'])) and np.isfinite(pro_num(th.iloc[0]['Özkaynak'])):
+                st.success('Net kâr ve özkaynak okunabildi. Yıllık mali tablolar ayrıştırılıyor.')
+            else:st.warning('Gerekli mali kalemler eksik. 300 şirketi tekrar taramadan önce veri notunu kontrol edin.')
+            st.dataframe(th,hide_index=True,use_container_width=True)
+            for msg in te:st.warning(msg)
     value_job=st.session_state.get('value_job')
     value_same=bool(value_job and value_job['markets']==tuple(markets))
     value_pending=bool(value_same and len(value_job['records'])<len(value_job['universe']))
@@ -974,7 +1038,7 @@ with st.expander('Bilanço tarama ayarları',expanded=True):
             if value_start:
                 with st.spinner('Piyasa değerine göre ilk 300 şirket belirleniyor…'):
                     vu,vw,vc=value_universe(markets)
-                value_job={'markets':tuple(markets),'universe':vu,'warnings':vw,'coverage':vc,'records':[],'details':{},'started':datetime.now(timezone.utc).isoformat()}
+                value_job={'schema':2,'markets':tuple(markets),'universe':vu,'warnings':vw,'coverage':vc,'records':[],'details':{},'started':datetime.now(timezone.utc).isoformat()}
                 st.session_state['value_job']=value_job
                 st.session_state.pop('value_detail',None)
             if value_job['universe']:
@@ -1013,7 +1077,7 @@ if st.session_state.get('value_job'):
                 if candidates.empty:st.info('Bu eşiklerle yeterli veriye sahip araştırma adayı bulunamadı. Sonuç uydurulmaz.')
                 else:
                     candidates['Yahoo Finance']=candidates['Hisse'].map(lambda x:'https://finance.yahoo.com/quote/'+quote(x,safe=''))
-                    cols=['Şirket adı','Borsa','Sektör','Alt sektör','Fırsat puanı','Ucuzluk puanı','Kalite puanı','Büyüme puanı','Yöntem','Çarpan','Akran medyanı','Akrana göre iskonto %','Akran sayısı','Akran grubu','Gelir büyümesi %','Kâr/FFO büyümesi %','ROE %','FCF marjı %','Net borç / EBITDA','Mali dönem','Son fiyat','İşlem para birimi','Yahoo Finance']
+                    cols=['Şirket adı','Borsa','Sektör','Alt sektör','Fırsat puanı','Ucuzluk puanı','Kalite puanı','Büyüme puanı','Yöntem','Çarpan','Çarpan kaynağı','Akran medyanı','Akrana göre iskonto %','Akran sayısı','Akran grubu','Gelir büyümesi %','Kâr/FFO büyümesi %','ROE %','FCF marjı %','Net borç / EBITDA','Mali dönem','Son fiyat','İşlem para birimi','Yahoo Finance']
                     st.dataframe(candidates[cols].round(2),hide_index=True,use_container_width=True,column_config=links)
                     st.download_button('Adayları CSV indir',candidates[cols].to_csv(index=False).encode('utf-8-sig'),'bilanco_firsat_adaylari.csv',key='value_candidates_csv')
                     choices=list(zip(candidates['Piyasa'],candidates['Hisse'],candidates['Borsa']));nm={k:n for k,n in zip(choices,candidates['Şirket adı'])}
