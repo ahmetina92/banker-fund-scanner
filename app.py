@@ -479,6 +479,334 @@ def dual_signal(candles, exchange, selected, window=3, distance=0.5, categories=
         details['DUAL '+name]=f'{events[name][2]} ({events[name][1]} mum önce)' if name in matched else '—'
     return bool(pairs),len(matched),details
 
+# --- BACKTEST & FUNDAMENTAL PRO (bağımsız, mevcut tarama fonksiyonları korunur) ---
+from datetime import datetime, timezone
+
+
+def pro_num(x):
+    try:
+        v=float(x)
+        return v if np.isfinite(v) else np.nan
+    except (ValueError, TypeError, OverflowError):
+        return np.nan
+
+
+def pro_ratio(a,b):
+    return a/b if np.isfinite(a) and np.isfinite(b) and b>0 else np.nan
+
+
+def pro_zone(exchange):
+    return 'America/New_York' if exchange in ('NASDAQ','NYSE') else 'Europe/Istanbul' if exchange=='BIST' else 'Europe/Berlin'
+
+
+def pro_closed(raw, tf, exchange, now=None):
+    # Deliberately conservative: omit today's session and current calendar week.
+    now=pd.Timestamp.now(tz=pro_zone(exchange)) if now is None else pd.Timestamp(now)
+    if now.tzinfo is None: now=now.tz_localize(pro_zone(exchange))
+    else: now=now.tz_convert(pro_zone(exchange))
+    idx=pd.DatetimeIndex(raw.index)
+    local=idx.tz_convert(pro_zone(exchange)).tz_localize(None) if idx.tz is not None else idx
+    clean=raw.copy(); clean.index=local
+    clean=clean.sort_index(); clean=clean[~clean.index.duplicated(keep='last')]
+    clean=clean.loc[clean.index.normalize()<now.tz_localize(None).normalize()]
+    result=candles_for(clean,tf,exchange)
+    if tf=='1W':
+        monday=now.tz_localize(None).normalize()-pd.Timedelta(days=now.weekday())
+        result=result.loc[result.index<monday]
+    return result
+
+
+def pro_atr(df, length=14):
+    h,l,c=(df[k].to_numpy(float) for k in ('High','Low','Close'))
+    tr=np.maximum(h-l,np.maximum(abs(h-np.r_[c[0],c[:-1]]),abs(l-np.r_[c[0],c[:-1]])))
+    a=np.full(len(c),np.nan)
+    if len(c)>=length:
+        a[length-1]=tr[:length].mean()
+        for i in range(length,len(c)): a[i]=(a[i-1]*(length-1)+tr[i])/length
+    return a
+
+
+def pro_past_daily(daily, stamp, tf):
+    # 4H: use previous sessions only; 1D/1W: close known at signal time.
+    end=pd.Timestamp(stamp).normalize()
+    return daily.loc[daily.index.normalize()<end] if tf=='4H' else daily.loc[daily.index.normalize()<=end]
+
+
+def pro_past_volume(daily, stamp, tf, exchange):
+    past=pro_past_daily(daily,stamp,tf)
+    hist=past.loc[past.index.normalize()<pd.Timestamp(stamp).normalize()].tail(20)
+    if len(hist)<20 or 'Volume' not in hist or hist.Volume.isna().any(): return {'Day Trade':'Veri yok','RVOL (tam gün bazlı)':None}
+    amount=float((hist.Close*hist.Volume).mean()); base=float(hist.Volume.mean())
+    high,ok,mid=(500e6,100e6,20e6) if exchange=='BIST' else (50e6,10e6,2e6)
+    rv=None
+    if tf=='1D' and len(past) and past.index[-1].normalize()==pd.Timestamp(stamp).normalize() and base>0:
+        rv=pro_num(past.Volume.iloc[-1])/base
+    return {'Day Trade':'Çok yüksek' if amount>=high else 'Uygun' if amount>=ok else 'Orta' if amount>=mid else 'Düşük','RVOL (tam gün bazlı)':rv}
+
+
+def pro_signal(prefix, daily, kind, tf, exchange, settings):
+    # Each call receives only bars observable when the historical signal was generated.
+    if kind=='Banker Fund':
+        v=calc_fundtrend(prefix)
+        if not np.isfinite(v): raise ValueError('Banker Fund ısınma verisi eksik')
+        return 1 if v<5 else 0
+    if kind=='Bollinger': return 1 if bollinger_zone(prefix)[0] else 0
+    if kind=='Supertrend':
+        return 1 if supertrend_pro(prefix,None,exchange,settings['st_categories'],settings['st_distance'])[0] else 0
+    if kind=='DUAL':
+        hit,_,d=dual_signal(prefix,exchange,settings['dual_selected'],settings['dual_window'],settings['st_distance'],settings['st_categories'],settings['dual_scan_mode'])
+        if d.get('DUAL veri uyarısı'): raise ValueError(d['DUAL veri uyarısı'])
+        return 1 if hit else 0
+    if kind=='MASTER':
+        past=pro_past_daily(daily,prefix.index[-1],tf)
+        volume=pro_past_volume(daily,prefix.index[-1],tf,exchange)
+        hit,_,d=master_fusion(past,prefix,tf,exchange,volume,settings['threshold'],settings['require_volume'])
+    else:
+        hit,_,d=(nostradamus if kind=='NOSTRADAMUS' else lorentzian)(prefix)
+    if not hit:return 0
+    direction=d.get('Sinyal yönü','')
+    return 1 if direction.endswith('AL') else -1 if direction.endswith('SAT') else 0
+
+
+def pro_trade(candles, i, side, atr, stop_atr, target_atr, hold, cost_bps):
+    # Signal close i, entry next open; both barriers in same candle => stop first.
+    j=i+1; entry=float(candles.Open.iloc[j]); risk=atr*stop_atr
+    stop=entry-side*risk; target=entry+side*atr*target_atr
+    if entry<=0 or risk<=0 or min(stop,target)<=0: return None
+    end=j+hold-1; exit_price=None; reason=''; exit_i=end; touches=[False]*3
+    # Independent hypothetical TP1/2/3 in R, same stop, until holding-limit.
+    # Report touches up to the actual strategy exit (no post-exit hindsight).
+    for k in range(j,end+1):
+        o,h,l,c=(float(candles[x].iloc[k]) for x in ('Open','High','Low','Close'))
+        stop_hit=(l<=stop if side==1 else h>=stop)
+        target_hit=(h>=target if side==1 else l<=target)
+        if stop_hit:
+            exit_price=min(o,stop) if side==1 else max(o,stop); reason='Stop'; exit_i=k; break
+        for m in range(3):
+            level=entry+side*risk*(m+1)
+            if level>0 and (h>=level if side==1 else l<=level):
+                # No credit beyond actual take-profit on the exit candle.
+                if not target_hit or (m+1)*risk<=target_atr*atr+1e-10: touches[m]=True
+        if target_hit:
+            exit_price=target; reason='Hedef'; exit_i=k; break
+        if k==end: exit_price=c; reason='Süre'; exit_i=k
+    fee=cost_bps/10000*(1+exit_price/entry)
+    net=side*(exit_price-entry)/entry-fee
+    return {'Sinyal zamanı':str(candles.index[i]),'Giriş zamanı':str(candles.index[j]),'Çıkış zamanı':str(candles.index[exit_i]),'Yön':'AL (long)' if side==1 else 'SAT (varsayımsal short)','Giriş':entry,'Çıkış':exit_price,'Stop':stop,'Hedef':target,'Net getiri %':net*100,'Çıkış nedeni':reason,'TP1 (1R)':touches[0],'TP2 (2R)':touches[1],'TP3 (3R)':touches[2],'_exit':exit_i}
+
+
+def pro_backtest(candles,daily,kind,tf,exchange,settings,years=2,max_bars=120,hold=10,stop_atr=1.,target_atr=2.,cost_bps=10.,side_filter=0,progress=None):
+    if len(candles)<hold+22: raise ValueError('Backtest için yetersiz kapalı mum')
+    if not np.isfinite(candles[['Open','High','Low','Close']].to_numpy(float)).all(): raise ValueError('OHLC geçersiz')
+    # Full lookback history for indicators, evaluation only in requested trailing window.
+    first=int(candles.index.searchsorted(candles.index[-1]-pd.DateOffset(years=years)))
+    warm=70 if kind=='Banker Fund' else 100 if kind in ('Lorentzian','MASTER','DUAL') else 30
+    stop=len(candles)-hold
+    start=max(warm-1,first,stop-max_bars)
+    if start>=stop: raise ValueError('Değerlendirilebilir tamamlanmış dönem yok')
+    atr=pro_atr(candles); trades=[]; errors=[]; tested=0; occupied=-1
+    for i in range(start,stop):
+        if progress: progress((i-start+1)/(stop-start))
+        if i<=occupied: continue
+        try:
+            side=pro_signal(candles.iloc[:i+1],daily,kind,tf,exchange,settings)
+            tested+=1
+            if not side or (side_filter and side!=side_filter):continue
+            t=pro_trade(candles,i,side,atr[i],stop_atr,target_atr,hold,cost_bps)
+            if t is None: errors.append('Geçersiz giriş/stop/hedef');continue
+            occupied=t.pop('_exit');trades.append(t)
+        except Exception as exc: errors.append(str(exc)[:160])
+    returns=np.array([t['Net getiri %']/100 for t in trades]); n=len(returns)
+    eq=np.r_[1.,np.cumprod(1+returns)] if n else np.array([1.])
+    if n and (eq<=0).any():
+        # Unlevered equity exhausted: no meaningful compound-equity statistic thereafter.
+        compound=dd=np.nan
+    else:
+        compound=(eq[-1]-1)*100 if n else np.nan
+        dd=float((1-eq/np.maximum.accumulate(eq)).max()*100) if n else np.nan
+    gain=returns[returns>0].sum(); loss=-returns[returns<0].sum()
+    return {'İşlem':n,'Başarı %':float((returns>0).mean()*100) if n else np.nan,'Ort. net %':float(returns.mean()*100) if n else np.nan,'Profit factor':gain/loss if loss>0 else np.nan,'Toplam bileşik %':compound,'Maks. gerçekleşen DD %':dd,'TP1 %':float(np.mean([t['TP1 (1R)'] for t in trades])*100) if n and target_atr>=stop_atr else np.nan,'TP2 %':float(np.mean([t['TP2 (2R)'] for t in trades])*100) if n and target_atr>=2*stop_atr else np.nan,'TP3 %':float(np.mean([t['TP3 (3R)'] for t in trades])*100) if n and target_atr>=3*stop_atr else np.nan,'Stop %':float(np.mean([t['Çıkış nedeni']=='Stop' for t in trades])*100) if n else np.nan,'Hedef %':float(np.mean([t['Çıkış nedeni']=='Hedef' for t in trades])*100) if n else np.nan,'Test başlangıcı':str(candles.index[start]),'Test bitişi':str(candles.index[stop-1]),'Aday mum':stop-start,'Hatasız koşul kontrolü':tested,'Hata sayısı':len(errors),'Uyarı':'; '.join(dict.fromkeys(errors))[:500],'PF notu':'Zararlı işlem yok; PF tanımsız' if n and loss==0 else ''},pd.DataFrame(trades)
+
+
+# Yahoo Finance annual structured statements, not filing narrative / management guidance.
+PRO_FIELDS={
+ 'Gelir':('income','TotalRevenue','OperatingRevenue'), 'Net kâr':('income','NetIncomeCommonStockholders','NetIncome'),
+ 'EBITDA':('income','EBITDA'), 'Faaliyet kârı':('income','OperatingIncome'), 'EPS':('income','DilutedEPS'),
+ 'Özkaynak':('balance','StockholdersEquity','CommonStockEquity'), 'Toplam borç':('balance','TotalDebt'),
+ 'Nakit':('balance','CashCashEquivalentsAndShortTermInvestments','CashAndCashEquivalents'), 'Toplam varlık':('balance','TotalAssets'),
+ 'İşletme nakit akışı':('cash','OperatingCashFlow'), 'Serbest nakit akışı':('cash','FreeCashFlow'),
+ 'Yatırım harcaması':('cash','CapitalExpenditure'), 'Temettü':('cash','CashDividendsPaid'),
+ 'FFO':('income','FundsFromOperations','FFO')}
+
+
+def pro_financial_history(tables,now=None):
+    now=pd.Timestamp.today().normalize() if now is None else pd.Timestamp(now).tz_localize(None).normalize()
+    clean={}; dates=set()
+    for key,df in tables.items():
+        mapping={}
+        if isinstance(df,pd.DataFrame):
+            for col in df.columns:
+                try:
+                    date=pd.Timestamp(col).tz_localize(None).normalize()
+                    if date<=now and date.year>=1900: mapping[date]=col; dates.add(date)
+                except (TypeError,ValueError):pass
+        clean[key]=(df,mapping)
+    result=[]
+    for date in sorted(dates,reverse=True):
+        row={'Mali dönem':date.strftime('%Y-%m-%d')}
+        for field,(table,*aliases) in PRO_FIELDS.items():
+            df,mapping=clean.get(table,(None,{})); val=np.nan
+            if date in mapping:
+                for alias in aliases:
+                    if alias in df.index:
+                        val=pro_num(df.loc[alias,mapping[date]])
+                        if np.isfinite(val):break
+            row[field]=val
+        if not np.isfinite(row['Serbest nakit akışı']) and np.isfinite(row['İşletme nakit akışı']) and np.isfinite(row['Yatırım harcaması']):
+            row['Serbest nakit akışı']=row['İşletme nakit akışı']-abs(row['Yatırım harcaması'])
+        row['Net borç']=row['Toplam borç']-row['Nakit']
+        row['Net marj %']=100*pro_ratio(row['Net kâr'],row['Gelir'])
+        row['ROE (dönem sonu) %']=100*pro_ratio(row['Net kâr'],row['Özkaynak'])
+        result.append(row)
+    return pd.DataFrame(result,columns=['Mali dönem',*PRO_FIELDS,'Net borç','Net marj %','ROE (dönem sonu) %'])
+
+
+def pro_fetch_financial(symbol):
+    t=yf.Ticker(symbol); issues=[]; tables={}
+    try: info=t.get_info() or {}
+    except Exception as exc: info={};issues.append('Şirket bilgisi: '+str(exc)[:150])
+    for key,attr in [('income','income_stmt'),('balance','balance_sheet'),('cash','cashflow')]:
+        try:
+            df=getattr(t,attr);tables[key]=df
+            if df is None or df.empty:issues.append(attr+': veri yok')
+        except Exception as exc: issues.append(attr+': '+str(exc)[:150])
+    return info,pro_financial_history(tables),issues
+
+
+def pro_sector(info):
+    sector=str(info.get('sector') or '').lower(); industry=str(info.get('industry') or '').lower()
+    if 'reit' in industry:return 'REIT'
+    if 'financial' in sector or any(x in industry for x in ('bank','insurance','credit services','capital markets')):return 'Finans'
+    if not sector:return 'Bilinmiyor'
+    if 'real estate' in sector:return 'Gayrimenkul'
+    return 'Faaliyet şirketi'
+
+
+def pro_projection(info,history):
+    warnings=[]; rows=[]; assumptions={}; model=pro_sector(info)
+    if history.empty:return pd.DataFrame(),{},['Yıllık mali tablo yok.']
+    actual=history[history['Gelir'].notna()|history['Net kâr'].notna()]
+    if actual.empty:return pd.DataFrame(),{},['Gelir ve kâr verisi yok.']
+    last=actual.iloc[0]; year=int(last['Mali dönem'][:4]); currency=info.get('financialCurrency'); quote_currency=info.get('currency')
+    if year<2023 or year>2026:return pd.DataFrame(),{},['2027–2029 projeksiyonu için son mali dönem uygun değil (2023–2026 gerekli).']
+    rev=pro_num(last['Gelir']); profit=pro_num(last['Net kâr']); equity=pro_num(last['Özkaynak']); ffo=pro_num(last['FFO']); eps=pro_num(last['EPS']); ebitda=pro_num(last['EBITDA']); fcf=pro_num(last['Serbest nakit akışı'])
+    shares=pro_num(info.get('sharesOutstanding')); price=pro_num(info.get('currentPrice'))
+    if not np.isfinite(price):price=pro_num(info.get('regularMarketPrice'))
+    same_currency=bool(currency and quote_currency and currency==quote_currency)
+    if not same_currency:warnings.append('Raporlama ve işlem para birimi farklı/bilinmiyor; hisse başına değerleme kapalı (kur/ADR dönüşümü yapılmıyor).')
+    if info.get('quoteType') not in (None,'EQUITY'):same_currency=False;warnings.append('Hisse dışı enstrüman: değerleme kapalı.')
+    if any(x in str(info.get('longName') or '').lower() for x in (' adr','depositary receipt','depositary shares')):
+        same_currency=False;warnings.append('ADR/pay dönüşüm oranı doğrulanmadı; değerleme kapalı.')
+    if not np.isfinite(shares) or shares<=0:warnings.append('Güncel pay adedi eksik; değerleme kapalı.')
+    prior=actual.iloc[1] if len(actual)>1 else None
+    growth=np.nan
+    if prior is not None and rev>0 and pro_num(prior['Gelir'])>0:
+        gap=year-int(prior['Mali dönem'][:4]);growth=(rev/float(prior['Gelir']))**(1/gap)-1 if gap>0 else np.nan
+    if not np.isfinite(growth):warnings.append('Tarihsel gelir büyümesi eksik; büyüme gerektiren projeksiyonlar boş.')
+    base_growth=float(np.clip(growth,-.25,.25)) if np.isfinite(growth) else np.nan
+    if np.isfinite(growth) and base_growth!=growth:warnings.append('Aşırı büyüme baz varsayımında ±%25 ile sınırlandı; nominal (enflasyon düzeltilmedi).')
+    margin=pro_ratio(profit,rev); em=pro_ratio(ebitda,rev); fm=pro_ratio(fcf,rev)
+    payout=pro_ratio(abs(pro_num(last['Temettü'])),profit)
+    if np.isfinite(payout):payout=float(np.clip(payout,0,1))
+    if model=='Finans' and not np.isfinite(payout):warnings.append('Temettü dağıtım oranı yok; defter değeri projeksiyonu yapılmadı.')
+    if model=='REIT':
+        warnings.append('REIT: raporlanmış FFO yoksa P/FFO değerleme yapılmaz; GAAP net kâr ikame edilmez.' if not np.isfinite(ffo) else 'REIT: P/FFO; AFFO ve NAV doğrulanmadı.')
+    if model in ('Bilinmiyor','Gayrimenkul'):warnings.append('Sektöre uygun değerleme için yeterli sınıflandırma/NAV yok; fiyat senaryosu boş.')
+    # Capital-intensive operating industries: EV/EBITDA less net debt.
+    sector=str(info.get('sector') or '').lower(); industry=str(info.get('industry') or '').lower()
+    ev_model=model=='Faaliyet şirketi' and (sector in ('industrials','utilities','energy','basic materials') or any(k in industry for k in ('telecom','railroad','airline','steel','automotive')))
+    net_debt=pro_num(last['Net borç']); ev_multiple=pro_num(info.get('enterpriseToEbitda'))
+    if ev_model and not np.isfinite(net_debt):warnings.append('Net borç eksik; EV/EBITDA fiyat senaryosu boş.')
+    # Current market multiples are anchors, not peer-derived fair value or probabilities.
+    pe=pro_num(info.get('trailingPE')); pb=pro_num(info.get('priceToBook'))
+    pffo=pro_ratio(price*shares,ffo) if same_currency else np.nan
+    anchor=pb if model=='Finans' else pffo if model=='REIT' else (ev_multiple if ev_model else pe) if model=='Faaliyet şirketi' else np.nan
+    method={'Finans':'P/B','REIT':'P/FFO','Faaliyet şirketi':'EV/EBITDA' if ev_model else 'F/K','Bilinmiyor':'Yok','Gayrimenkul':'Yok'}[model]
+    if not np.isfinite(anchor) or anchor<=0:warnings.append('Pozitif güncel '+method+' çarpanı yok; fiyat senaryosu boş.')
+    assumptions={'Son gerçekleşen dönem':last['Mali dönem'],'Sektör modeli':model,'Değerleme':method,'Tarihsel gelir büyümesi %':growth*100,'Baz büyüme %':base_growth*100,'Baz net marj %':margin*100,'Güncel çarpan':anchor,'Rapor para birimi':currency,'İşlem para birimi':quote_currency,'Pay adedi (sabit varsayım)':shares,'Temettü dağıtım oranı %':payout*100 if model=='Finans' else np.nan,'Sabit net borç (EV/EBITDA)':net_debt if ev_model else np.nan}
+    for name,g_delta,m_delta,multiple_factor in [('Kötümser',-.05,-.03,.8),('Baz',0.,0.,1.),('İyimser',.05,.03,1.2)]:
+        g=float(np.clip(base_growth+g_delta,-.35,.35)) if np.isfinite(base_growth) else np.nan
+        adjusted_margin=float(np.clip(margin+m_delta,-1,1)) if np.isfinite(margin) else np.nan
+        multiple=anchor*multiple_factor if np.isfinite(anchor) and anchor>0 else np.nan
+        book=equity
+        for y in range(year+1,2030):
+            r=rev*(1+g)**(y-year) if rev>0 and np.isfinite(g) else np.nan
+            p=r*adjusted_margin if np.isfinite(r) else np.nan
+            projected_ffo=ffo*(1+g)**(y-year) if np.isfinite(ffo) and np.isfinite(g) else np.nan
+            if model=='Finans':book=book+p*(1-payout) if np.isfinite([book,p,payout]).all() else np.nan
+            value_base=book if model=='Finans' else projected_ffo if model=='REIT' else p if model=='Faaliyet şirketi' else np.nan
+            value=pro_ratio(value_base,shares)*multiple if same_currency and value_base>0 and np.isfinite(multiple) else np.nan
+            if ev_model:
+                implied_ev=r*em*multiple
+                implied_equity=implied_ev-net_debt
+                value=pro_ratio(implied_equity,shares) if same_currency and np.isfinite(implied_ev) and implied_ev>0 and implied_equity>0 else np.nan
+            if y>=2027:
+                rows.append({'Senaryo':name,'Mali yıl':y,'Gelir':r,'Net kâr':p,'Net marj %':adjusted_margin*100,'EPS (pay sabit)':pro_ratio(p,shares) if same_currency else np.nan,'EBITDA':r*em if model=='Faaliyet şirketi' else np.nan,'Serbest nakit akışı':r*fm if model=='Faaliyet şirketi' else np.nan,'Özkaynak':book if model=='Finans' else np.nan,'FFO':projected_ffo if model=='REIT' else np.nan,'Büyüme %':g*100,'Çarpan':multiple,'Senaryo fiyatı':value,'Fiyata fark %':(value/price-1)*100 if np.isfinite(value) and price>0 else np.nan})
+    return pd.DataFrame(rows),assumptions,warnings
+
+
+def pro_fund_score(info,history):
+    if history.empty:return np.nan,[],0
+    r=history.iloc[0]; model=pro_sector(info); rules=[]
+    if pd.Timestamp(r['Mali dönem']) < pd.Timestamp.today().normalize()-pd.DateOffset(months=24):return np.nan,[],0
+    def rule(label,metric,fn):
+        if np.isfinite(metric):rules.append((label,100. if fn(metric) else 0.))
+    rule('Pozitif net kâr',pro_num(r['Net kâr']),lambda x:x>0)
+    rule('Pozitif özkaynak',pro_num(r['Özkaynak']),lambda x:x>0)
+    rule('ROE ≥ %10',pro_num(r['ROE (dönem sonu) %']),lambda x:x>=10)
+    if len(history)>1:
+        g=pro_ratio(pro_num(r['Gelir']),pro_num(history.iloc[1]['Gelir']))
+        rule('Gelir artışı',g,lambda x:x>1)
+    if model=='Faaliyet şirketi':
+        rule('Pozitif FCF',pro_num(r['Serbest nakit akışı']),lambda x:x>0)
+        rule('Net borç / EBITDA ≤ 3',pro_ratio(pro_num(r['Net borç']),pro_num(r['EBITDA'])),lambda x:x<=3)
+    elif model=='REIT':rule('Pozitif FFO',pro_num(r['FFO']),lambda x:x>0)
+    if model in ('Bilinmiyor','Gayrimenkul'):return np.nan,rules,len(rules)
+    required=5 if model=='Faaliyet şirketi' else 4
+    return (float(np.mean([v for _,v in rules])) if len(rules)>=required else np.nan),rules,len(rules)
+
+
+def pro_master_score(bt,fund,volume,short=False):
+    # Heuristic quality score, not signal, not return forecast. No missing-value reweighting.
+    if short:return np.nan
+    if not bt or bt['İşlem']<20 or bt['Hata sayısı'] or not np.isfinite(fund):return np.nan
+    win=pro_num(bt['Başarı %']); avg=pro_num(bt['Ort. net %']); pf=pro_num(bt['Profit factor']); dd=pro_num(bt['Maks. gerçekleşen DD %'])
+    if not np.isfinite([win,avg,pf,dd]).all():return np.nan
+    v={'Çok yüksek':100,'Uygun':75,'Orta':45,'Düşük':15}.get(volume)
+    if v is None:return np.nan
+    technical=.4*win+.3*np.clip(pf/2*100,0,100)+.2*np.clip(50+avg*10,0,100)+.1*np.clip(100-dd*2,0,100)
+    return float(.45*technical+.45*fund+.10*v)
+
+
+def pro_note(name,info,hist,projection,assumptions,warnings):
+    if hist.empty:return f'{name}: yıllık mali veri alınamadı. Finansal değerlendirme yapılamıyor.'
+    r=hist.iloc[0]; currency=info.get('financialCurrency') or 'para birimi bilinmiyor'
+    def fmt(x):return f'{float(x):,.2f}' if np.isfinite(pro_num(x)) else 'veri yok'
+    parts=[f"{name} — Sektör: {info.get('sector') or 'bilinmiyor'} / {info.get('industry') or 'bilinmiyor'}. {r['Mali dönem']} mali döneminde gelir {fmt(r['Gelir'])}, net kâr {fmt(r['Net kâr'])}, özkaynak {fmt(r['Özkaynak'])} ({currency}). Net marj %{fmt(r['Net marj %'])}."]
+    if len(hist)>1:
+        g=pro_ratio(pro_num(r['Gelir']),pro_num(hist.iloc[1]['Gelir']))
+        if np.isfinite(g):parts.append(f"Önceki mevcut yıllık döneme kıyasla gelir değişimi %{(g-1)*100:.2f}.")
+    if pro_sector(info)=='Faaliyet şirketi':parts.append(f"Serbest nakit akışı: {fmt(r['Serbest nakit akışı'])}; net borç: {fmt(r['Net borç'])}. Negatif nakit akışı ya da yüksek borç ayrıca incelenmelidir.")
+    elif pro_sector(info)=='Finans':parts.append(f"Dönem sonu özkaynak kârlılığı %{fmt(r['ROE (dönem sonu) %'])}. Sermaye yeterliliği, riskli krediler ve sigorta karşılıkları bu veriyle doğrulanmadı.")
+    elif pro_sector(info)=='REIT':parts.append('FFO, doluluk, borç vadesi ve NAV ayrı incelenmelidir.')
+    if not projection.empty:
+        p=projection[(projection['Senaryo']=='Baz') & (projection['Mali yıl']==2029)].iloc[0]
+        parts.append(f"2029 baz senaryosu: gelir {fmt(p['Gelir'])}, net kâr {fmt(p['Net kâr'])}; {assumptions.get('Değerleme')} senaryo fiyatı {fmt(p['Senaryo fiyatı'])} ({info.get('currency') or 'bilinmiyor'}). Bu bir tahmin modeli, yönetim beklentisi veya fiyat hedefi değildir.")
+    if warnings:parts.append('Veri ve model sınırlamaları: '+'; '.join(warnings))
+    parts.append('Kaynak: Yahoo Finance yıllık yapılandırılmış mali tablolar. Faaliyet raporu metni, dipnotlar ve bağımsız denetçi görüşü otomatik okunmamıştır.')
+    return '\n\n'.join(parts)
+
+
 # Streamlit arayuzu
 from pathlib import Path
 import pandas as pd
@@ -486,7 +814,7 @@ import yfinance as yf
 from urllib.parse import quote
 import streamlit as st
 st.set_page_config(page_title='Banker Fund & Supertrend & NOSTRADAMUS & Lorentzian',page_icon='📈',layout='wide')
-st.title('📈 Hisse Tarayıcı — DUAL SIGNAL PRO V2 / 20 Tarama')
+st.title('📈 Hisse Tarayıcı — DUAL PRO V2 + INVESTMENT PRO / 20 Tarama')
 st.caption('NASDAQ · NYSE · Almanya · BIST | Güncel mum dahil | SUPER TREND PRO V1')
 st.warning('Ücretsiz veriler gecikebilir veya eksik olabilir. Almanya otomatik sembol kaynağı resmî API değildir; tüm hisseler garanti edilmez. 4H mumları saatlik veriden oluşturulur ve TradingView ile farklı olabilir.')
 @st.cache_data(ttl=3600,show_spinner=False)
@@ -647,6 +975,9 @@ if mode:
             if not row['Şirket adı']: row['Şirket adı']=lookup_name(row['Hisse'])
         st.session_state['fusion_settings']=(threshold,require_volume)
     st.session_state['results']=(mode,rows,warnings)
+    st.session_state['pro_scan_settings']={'st_categories':list(st_categories),'st_distance':st_distance,'dual_selected':list(dual_selected),'dual_window':dual_window,'dual_scan_mode':dual_scan_mode,'threshold':threshold,'require_volume':require_volume}
+    for _key in ('pro_results','pro_selected','pro_run_parameters'):
+        st.session_state.pop(_key,None)
 if 'results' in st.session_state:
     (kind,tf),rows,warnings=st.session_state['results']; df=pd.DataFrame(rows); hits=df[df.Durum=='Sinyal']; errors=df[df.Durum=='Hata']
     st.subheader(f'{kind} — {tf}')
@@ -681,3 +1012,101 @@ if 'results' in st.session_state:
         query=st.text_input('Şirket adı veya kod ile ara',key='query'); all_rows=display_rows(df); st.dataframe(all_rows[all_rows['Şirket adı'].str.contains(query,case=False,regex=False) | df.Hisse.str.contains(query,case=False,regex=False)],hide_index=True,column_config=links)
         st.download_button('Tüm sonuçları CSV indir',display_rows(df).to_csv(index=False).encode('utf-8-sig'),'tum_sonuclar.csv')
     if len(errors) or warnings: st.warning('Tarama kapsamı eksik olabilir; veri ve liste hatalarını kontrol edin.')
+
+# --- PRO sonuç analizi; taramadan sonra isteğe bağlı, ayrı oturum durumu ---
+if 'results' in st.session_state and 'pro_scan_settings' in st.session_state:
+    st.divider()
+    st.header('BACKTEST PERFORMANCE PRO · FUNDAMENTAL ANALYSIS & FORECAST PRO')
+    st.caption('Seçili sinyaller üzerinde, tarama ayarları sabitlenerek çalışır. Ana 20 tarama değişmedi. Analiz için ayrı düğme kullanılır.')
+    (pro_kind,pro_tf),pro_rows,_=st.session_state['results']
+    pro_hits=[r for r in pro_rows if r['Durum']=='Sinyal']
+    if pro_hits:
+        pro_names={r['Hisse']:r for r in pro_hits}
+        pro_selected=st.multiselect('Analiz edilecek şirketler (en çok 5)',list(pro_names),default=list(pro_names)[:1],format_func=lambda s:(pro_names[s]['Şirket adı'] or s)+' — '+pro_names[s]['Borsa'],key='pro_selected')
+        c1,c2,c3=st.columns(3)
+        with c1:
+            pro_years=st.selectbox('Backtest hedef geçmişi (yıl)',[1,2,5],index=1)
+            pro_hold=st.number_input('En fazla açık kalınacak mum',1,60,10)
+        with c2:
+            pro_max=st.selectbox('En fazla değerlendirilecek son sinyal mumu',[30,60,120,250,500],index=0 if pro_kind in ('MASTER','Lorentzian','DUAL') else 3)
+            pro_stop=st.number_input('Stop (ATR14 katsayısı)',0.25,10.,1.,0.25)
+        with c3:
+            pro_cost=st.number_input('Tek yön maliyet + kayma (bps)',0.,200.,10.,1.)
+            pro_target=st.number_input('Hedef (ATR14 katsayısı)',0.25,20.,2.,0.25)
+        pro_side_label=st.radio('Backtest yönü',['Mevcut sinyal yönü','AL / long','SAT / varsayımsal short','AL ve SAT'],horizontal=True)
+        st.caption('Kapalı mumlar; mevcut gün ve hafta hariç. Sinyal kapanışı → sonraki mum açılışı. Aynı mumda stop ve hedef varsa stop öncelikli. Bir seferde bir pozisyon, kalan süresi eksik işlemler yok. SAT varsayımsal açığa satış; borçlanma maliyeti/temettü yok. Fiyat getirisi, portföy performansı değildir. TP1–3, gerçek çıkışa kadar 1R/2R/3R erişimi; seçilen hedef üzerindeki TP oranları boş bırakılır. Son N sınırı ve veri erişimi hedeflenen yıl sayısını kısaltabilir.')
+        if pro_kind in ('MASTER','Lorentzian','DUAL'):st.warning('ML içeren geçmiş sinyaller her tarih için ayrı geçmiş veriyle yeniden hesaplanır; yavaş olabilir. Önce 30 mum ve tek şirket ile deneyin.')
+        pro_do_bt=st.checkbox('Backtest hesapla',value=True,key='pro_do_bt')
+        pro_do_fin=st.checkbox('Finansal analiz + 2027–2029 projeksiyon hesapla',value=True,key='pro_do_fin')
+        if st.button('📊 Seçili şirketleri analiz et',key='pro_run',type='primary'):
+            if not pro_selected or len(pro_selected)>5 or not (pro_do_bt or pro_do_fin):st.error('1–5 şirket ve en az bir analiz seçin.')
+            else:
+                pro_results=[]; bar=st.progress(0); cfg=st.session_state['pro_scan_settings']
+                for ix,symbol in enumerate(pro_selected):
+                    row=pro_names[symbol]; ex=row['Borsa']; entry={'row':row,'bt':{},'trades':pd.DataFrame(),'history':pd.DataFrame(),'forecast':pd.DataFrame(),'assumptions':{},'note':'','warnings':[],'fund':np.nan,'fund_rules':[],'master':np.nan,'direction':'','source':f'https://finance.yahoo.com/quote/{quote(symbol,safe="")}/financials/','fetch_time':datetime.now(timezone.utc).isoformat()}
+                    current=str(row.get('Sinyal yönü','')); side=(-1 if current.endswith('SAT') else 1) if pro_side_label=='Mevcut sinyal yönü' else 1 if pro_side_label=='AL / long' else -1 if pro_side_label.startswith('SAT') else 0
+                    entry['direction']='AL' if side==1 else 'SAT' if side==-1 else 'AL ve SAT'
+                    if pro_do_bt:
+                        try:
+                            daily_raw=download_batch([symbol],period='max',interval='1d').get(symbol)
+                            if daily_raw is None or daily_raw.empty:raise ValueError('Günlük tarihsel veri yok')
+                            daily=pro_closed(daily_raw,'1D',ex)
+                            raw=download_batch([symbol],period='730d',interval='1h').get(symbol) if pro_tf=='4H' else daily_raw
+                            if raw is None or raw.empty:raise ValueError('Seçilen periyot için tarihsel veri yok')
+                            candles=pro_closed(raw,pro_tf,ex)
+                            entry['bt'],entry['trades']=pro_backtest(candles,daily,pro_kind,pro_tf,ex,cfg,pro_years,pro_max,int(pro_hold),float(pro_stop),float(pro_target),float(pro_cost),side,lambda f:bar.progress(min(1.,(ix+.8*f)/len(pro_selected)),text=f'{ix+1}/{len(pro_selected)}: {row["Şirket adı"]} backtest'))
+                            if entry['bt']['İşlem']<20:entry['warnings'].append('Backtest: 20’den az işlem; istatistiksel güven zayıf.')
+                            if pro_tf=='4H' and pro_years>1:entry['warnings'].append('Saatlik geçmiş sağlayıcı tarafından yaklaşık 730 günle sınırlı; daha kısa olabilir.')
+                            if pro_kind=='MASTER' and pro_tf=='4H':entry['warnings'].append('MASTER 4H backtest: gün içi günlük/haftalık veriye geleceği taşımamak için önceki günlük kapanışlar kullanılır; canlı koşuldan farklı olabilir.')
+                        except Exception as exc:entry['warnings'].append('Backtest: '+str(exc)[:250])
+                    if pro_do_fin:
+                        try:
+                            info,hist,issues=pro_fetch_financial(symbol)
+                            entry['history']=hist; entry['warnings'].extend(issues)
+                            fc,assumptions,issues=pro_projection(info,hist);entry['forecast']=fc;entry['assumptions']=assumptions;entry['warnings'].extend(issues)
+                            entry['fund'],entry['fund_rules'],_=pro_fund_score(info,hist)
+                            entry['note']=pro_note(row['Şirket adı'] or symbol,info,hist,fc,assumptions,entry['warnings'])
+                        except Exception as exc:entry['warnings'].append('Finansal analiz: '+str(exc)[:250])
+                    entry['master']=pro_master_score(entry['bt'],entry['fund'],row.get('Day Trade'),short=(side!=1 or current.endswith('SAT')))
+                    pro_results.append(entry);bar.progress((ix+1)/len(pro_selected),text=f'{ix+1}/{len(pro_selected)} analiz tamamlandı')
+                st.session_state['pro_results']=pro_results
+                st.session_state['pro_run_parameters']={'Yıl':pro_years,'Aday mum üst sınırı':pro_max,'Maks. bekleme mumu':pro_hold,'Stop ATR':pro_stop,'Hedef ATR':pro_target,'Tek yön bps':pro_cost,'Yön':pro_side_label}
+        if 'pro_results' in st.session_state:
+            results=st.session_state['pro_results']; summary=[]
+            for item in results:
+                row=item['row']; b=item['bt']; summary.append({'Şirket adı':row['Şirket adı'],'Borsa':row['Borsa'],'Yön':item['direction'],'MASTER INVESTMENT SCORE':item['master'],'Finansal kalite /100':item['fund'],**b,'Veri uyarısı':'; '.join(item['warnings'])})
+            summ=pd.DataFrame(summary).sort_values('MASTER INVESTMENT SCORE',ascending=False,na_position='last')
+            st.subheader('MASTER INVESTMENT SCORE — analiz sonuçları')
+            st.caption('Deneysel uzun yönlü kalite skoru: %45 geçmiş teknik performans, %45 finansal kalite, %10 hacim. En az 20 işlem, hatasız deneme ve yeterli finansal veri gerekir. Eksik veri varsa skor boş; başarı olasılığı, AL önerisi veya doğrulanmış model değildir. Farklı periyot ve sektör skorları doğrudan karşılaştırılmamalıdır.')
+            st.write('Kullanılan backtest ayarları:',st.session_state['pro_run_parameters'])
+            st.dataframe(summ,hide_index=True,use_container_width=True)
+            st.download_button('Analiz sonuçları CSV indir',summ.to_csv(index=False).encode('utf-8-sig'),'pro_sonuclar.csv',key='pro_summary_csv')
+            for ix,item in enumerate(results):
+                row=item['row']; name=row['Şirket adı'] or row['Hisse']; b=item['bt']
+                with st.expander(name+' — detaylı analiz',expanded=ix==0):
+                    st.caption(f"Veri çekim zamanı (UTC): {item['fetch_time']} · Kaynak: {item['source']}")
+                    st.markdown(f"[Yahoo Finance mali tablolar]({item['source']}) · [yfinance veri erişim belgeleri](https://ranaroussi.github.io/yfinance/reference/yfinance.financials.html)")
+                    if b:
+                        st.markdown('**BACKTEST PERFORMANCE PRO**')
+                        st.dataframe(pd.DataFrame([b]),hide_index=True,use_container_width=True)
+                        st.caption('PF = kazançlar / kayıplar (net işlem yüzdeleri). Drawdown yalnızca kapanan işlemlerin bileşik eğrisi; açık pozisyon düşüşü dahil değil. Backtest, tarihsel sinyal performansını test eder; güncel evrende seçim ve sağkalım yanlılığı olabilir. Parametreler dış örneklemde doğrulanmadı.')
+                        if not item['trades'].empty:
+                            st.dataframe(item['trades'],hide_index=True,use_container_width=True)
+                            st.download_button('İşlemleri CSV indir',item['trades'].to_csv(index=False).encode('utf-8-sig'),f"{row['Hisse']}_backtest.csv",key=f'pro_trades_{ix}')
+                    if not item['history'].empty:
+                        st.markdown('**FUNDAMENTAL ANALYSIS & FORECAST PRO**')
+                        st.caption('Yıllık mali dönem sonu; tutarlar raporlama para biriminde, ölçeklenmemiş. Boş = veri yok. Güncel/yeni yayımlanan veya yeniden düzenlenen tablolar; geçmiş tarihte yayımlanmış halini temsil etmez. Backtestte finansal veriler kullanılmaz.')
+                        st.dataframe(item['history'],hide_index=True,use_container_width=True)
+                        st.download_button('Mali tabloları CSV indir',item['history'].to_csv(index=False).encode('utf-8-sig'),f"{row['Hisse']}_finansal.csv",key=f'pro_hist_{ix}')
+                        if item['fund_rules']:st.write('Finansal kalite kriterleri (geçti=100, geçmedi=0):',dict(item['fund_rules']))
+                    if not item['forecast'].empty:
+                        st.markdown('**2027–2029 · Kötümser / Baz / İyimser**')
+                        st.caption('Varsayımlar: tarihsel nominal büyüme (baz ±25% sınırı), kötü/iyi büyüme ±5 yüzde puanı, net marj ±3 puan, güncel çarpan ×0,8/1,0/1,2. EBITDA ve FCF marjı sabit. Pay adedi ve EV/EBITDA modelinde son mali dönem net borcu sabit; finansal şirketlerde defter değeri kârın dağıtılmayan kısmı ile büyütülür. Eksik finansal veri tahminle doldurulmaz. Senaryo fiyatları iskonto edilmemiş gelecekteki nominal değerlerdir, hedef fiyat veya uzman tahmini değildir.')
+                        st.write('Varsayımlar:',item['assumptions'])
+                        st.dataframe(item['forecast'],hide_index=True,use_container_width=True)
+                        st.download_button('Projeksiyonu CSV indir',item['forecast'].to_csv(index=False).encode('utf-8-sig'),f"{row['Hisse']}_2027_2029.csv",key=f'pro_fc_{ix}')
+                    if item['note']:
+                        st.markdown('**Türkçe şirket bilgi notu**');st.write(item['note'])
+                        st.download_button('Bilgi notunu indir',item['note'].encode('utf-8'),f"{row['Hisse']}_bilgi_notu.txt",key=f'pro_note_{ix}')
+                    for issue in item['warnings']:st.warning(issue)
+    else:st.info('Analiz için önce bir taramada sinyal bulunması gerekir.')
